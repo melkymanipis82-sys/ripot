@@ -1,54 +1,324 @@
 #!/usr/bin/env python3
-"""
-FBMASSREPORTV3 — Flask API wrapper (single file).
-
-Cookies: cookies.json (env COOKIES_FILE) — flat cookie array, or account objects.
-
-Run:
-    pip install flask playwright && playwright install chromium
-    python app.py
-"""
 from __future__ import annotations
 
-import atexit
 import json
 import os
 import queue
 import shutil
+import signal
+import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
-from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from flask import Flask, jsonify, request, send_from_directory
 from playwright.sync_api import Browser, BrowserContext, Page, Playwright, sync_playwright
 
 BASE_DIR = Path(__file__).resolve().parent
-COOKIES_FILE = Path(os.environ.get("COOKIES_FILE", BASE_DIR / "cookies.json")).expanduser()
-SCREENSHOTS_DIR = Path(os.environ.get("SCREENSHOTS_DIR", BASE_DIR / "dead_screenshots"))
-
+COOKIES_STORE_PATH = BASE_DIR / "stored_cookies.json"
+STATE_STORE_PATH = BASE_DIR / "bot_state.json"
+SCREENSHOTS_DIR = BASE_DIR / "dead_screenshots"
 FACEBOOK_HOME_URL = "https://www.facebook.com/"
-APP_TITLE = "FBMASSREPORTV3 API"
+
+APP_TITLE = "FBMASSREPORTV3 TG BOT"
 APP_DEVELOPER = "Developed By CHDS Nico Adajar"
 
-API_TOKEN = os.environ.get("API_TOKEN", "").strip()
-HOST = os.environ.get("HOST", "0.0.0.0")
-PORT = int(os.environ.get("PORT", "8000"))
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "8800190970:AAFZbsmVd66TLUrk9_XcKhqTjxY0cTN2dWk").strip()
+TG_ADMIN_UID = int(os.environ.get("TG_ADMIN_UID", "6656858850"))
 
-TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
-TG_ADMIN_UID = int(os.environ.get("TG_ADMIN_UID", "0"))
+MAX_USER_LOOPS = int(os.environ.get("MAX_USER_LOOPS", "20"))
+REPORT_COOLDOWN_SECONDS = int(os.environ.get("REPORT_COOLDOWN_SECONDS", "180"))
+MAX_CONCURRENT_BROWSERS = max(1, int(os.environ.get("MAX_CONCURRENT_BROWSERS", "6")))
+MAX_MSG_WORKERS = max(4, int(os.environ.get("MAX_MSG_WORKERS", "16")))
+APPROVAL_NOTIFY_COOLDOWN = int(os.environ.get("APPROVAL_NOTIFY_COOLDOWN", "300"))
 
-LOG_BUFFER: deque[dict[str, Any]] = deque(maxlen=3000)
-_log_seq = 0
-_log_lock = threading.Lock()
+_ALLOWED_ENV = os.environ.get("TG_ALLOWED_UIDS", "").strip()
+ENV_ALLOWED_UIDS: set[int] = {TG_ADMIN_UID}
+if _ALLOWED_ENV:
+    for part in _ALLOWED_ENV.split(","):
+        p = part.strip()
+        if p.isdigit():
+            ENV_ALLOWED_UIDS.add(int(p))
 
 
-# ══════════════════════════ FLOW ENGINE (JS) ══════════════════════════
+class C:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[91m"
+    GREEN = "\033[92m"
+    YELLOW = "\033[93m"
+    CYAN = "\033[96m"
+
+
+def _log_line(msg: str, level: str = "info", label: str | None = None) -> None:
+    ts = time.strftime("%H:%M:%S")
+    lvl = level.upper()
+    color = C.CYAN
+    if lvl in ("ERROR", "DEAD", "DELETED"):
+        color = C.RED
+    elif lvl in ("WARN", "STOPPED"):
+        color = C.YELLOW
+    elif lvl == "OK":
+        color = C.GREEN
+    prefix = f"{C.BOLD}[{label}]{C.RESET} " if label else ""
+    print(f"{C.DIM}[{ts}]{C.RESET} {color}[{lvl:<7}]{C.RESET} {prefix}{msg}", flush=True)
+
+
+def _escape_html(text: Any) -> str:
+    s = str(text or "")
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _with_watermark(text: str) -> str:
+    wm = f"<i>{_escape_html(APP_DEVELOPER)}</i>"
+    if wm in text:
+        return text
+    return f"{text}\n━━━━━━━━━━━━━━━━━━━━\n{wm}"
+
+
+def _atomic_write_json(path: Path, payload: Any, lock: threading.Lock) -> None:
+    with lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+class TelegramBotClient:
+    def __init__(self, token: str, admin_uid: int) -> None:
+        self.token = token.strip()
+        self.admin_uid = int(admin_uid)
+        self.base_url = f"https://api.telegram.org/bot{self.token}" if self.token else ""
+        self._lock = threading.Lock()
+        self._rate_limit_until = 0.0
+        self.bot_username: str = ""
+
+    def enabled(self) -> bool:
+        return bool(self.token and self.admin_uid)
+
+    def _request_json(self, method: str, payload: dict[str, Any], timeout: int = 20) -> dict[str, Any] | None:
+        if not self.enabled():
+            return None
+
+        for attempt in range(3):
+            with self._lock:
+                now = time.monotonic()
+                if now < self._rate_limit_until:
+                    sleep_for = min(self._rate_limit_until - now, 5.0)
+                    time.sleep(sleep_for)
+
+                data = json.dumps(payload).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{self.base_url}/{method}",
+                    data=data,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        body = resp.read().decode("utf-8", errors="replace")
+                        parsed = json.loads(body)
+                        return parsed if isinstance(parsed, dict) else None
+                except urllib.error.HTTPError as exc:
+                    detail = ""
+                    retry_after = 0.0
+                    try:
+                        raw_err = exc.read().decode("utf-8", errors="replace")
+                        detail = raw_err[:200]
+                        err_json = json.loads(raw_err)
+                        params = err_json.get("parameters") if isinstance(err_json, dict) else None
+                        if isinstance(params, dict) and params.get("retry_after"):
+                            retry_after = float(params["retry_after"])
+                    except Exception:
+                        pass
+
+                    if exc.code == 429:
+                        wait_s = max(1.0, min(retry_after or (2.0 * (attempt + 1)), 15.0))
+                        self._rate_limit_until = time.monotonic() + wait_s
+                        if attempt < 2:
+                            continue
+                    _log_line(f"TG {method} HTTP {exc.code}: {detail}", "warn")
+                    return None
+                except Exception as exc:
+                    if attempt < 2:
+                        time.sleep(0.4 * (attempt + 1))
+                        continue
+                    _log_line(f"TG {method} failed: {exc}", "warn")
+                    return None
+        return None
+
+    def fetch_me(self) -> None:
+        res = self._request_json("getMe", {}, timeout=15)
+        if res and res.get("ok") and isinstance(res.get("result"), dict):
+            uname = str(res["result"].get("username") or "").strip().lstrip("@")
+            if uname:
+                self.bot_username = uname.lower()
+
+    def delete_webhook(self) -> None:
+        self._request_json("deleteWebhook", {"drop_pending_updates": False}, timeout=15)
+
+    def set_commands(self) -> None:
+        user_commands = [
+            {"command": "start", "description": "Bot overview and commands"},
+            {"command": "report", "description": "Start report: /report <profile|page> <url>"},
+            {"command": "cancel", "description": "Cancel your active report process"},
+            {"command": "status", "description": "Check your active process status"},
+            {"command": "ranking", "description": "Leaderboard of deleted accounts"},
+        ]
+        self._request_json(
+            "setMyCommands",
+            {"commands": user_commands, "scope": {"type": "default"}},
+            timeout=15,
+        )
+        admin_commands = user_commands + [
+            {"command": "approve", "description": "Approve user: /approve <tg_id>"},
+            {"command": "reject", "description": "Reject user: /reject <tg_id>"},
+            {"command": "cookies", "description": "List stored FB accounts"},
+            {"command": "addcookie", "description": "Add FB cookie"},
+            {"command": "delcookie", "description": "Remove FB account"},
+            {"command": "login", "description": "Verify FB account sessions"},
+        ]
+        self._request_json(
+            "setMyCommands",
+            {"commands": admin_commands, "scope": {"type": "chat", "chat_id": self.admin_uid}},
+            timeout=15,
+        )
+
+    def get_updates(self, offset: int | None, timeout: int = 20) -> tuple[list[dict[str, Any]], bool]:
+        if not self.enabled():
+            return [], False
+        params: dict[str, Any] = {
+            "timeout": timeout,
+            "allowed_updates": ["message"],
+        }
+        if offset is not None:
+            params["offset"] = offset
+        query = urllib.parse.urlencode(params)
+        url = f"{self.base_url}/getUpdates?{query}"
+        try:
+            with urllib.request.urlopen(url, timeout=timeout + 20) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, dict) and data.get("ok") and isinstance(data.get("result"), list):
+                    return data["result"], False
+        except (TimeoutError, urllib.error.URLError) as exc:
+            if "timed out" in str(exc).lower():
+                return [], True
+            _log_line(f"TG getUpdates error: {exc}", "warn")
+        except Exception as exc:
+            if "timed out" in str(exc).lower():
+                return [], True
+            _log_line(f"TG getUpdates error: {exc}", "warn")
+        return [], False
+
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+        parse_mode: str = "HTML",
+        reply_to_message_id: int | None = None,
+        message_thread_id: int | None = None,
+    ) -> int | None:
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "text": _with_watermark(text)[:4096],
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if reply_to_message_id:
+            payload["reply_to_message_id"] = int(reply_to_message_id)
+        if message_thread_id:
+            payload["message_thread_id"] = int(message_thread_id)
+        res = self._request_json("sendMessage", payload, timeout=20)
+        if res and res.get("ok") and isinstance(res.get("result"), dict):
+            return int(res["result"].get("message_id", 0) or 0) or None
+        return None
+
+    def edit_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+        parse_mode: str = "HTML",
+    ) -> bool:
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "message_id": int(message_id),
+            "text": _with_watermark(text)[:4096],
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        res = self._request_json("editMessageText", payload, timeout=20)
+        return bool(res and res.get("ok"))
+
+    def send_photo(
+        self,
+        chat_id: int,
+        photo_path: Path,
+        caption: str = "",
+        reply_to_message_id: int | None = None,
+        message_thread_id: int | None = None,
+    ) -> None:
+        if not self.enabled() or not photo_path.exists():
+            return
+        boundary = f"----ChdsBoundary{int(time.time() * 1000)}_{threading.get_ident()}"
+        file_bytes = photo_path.read_bytes()
+        final_caption = _with_watermark(caption) if caption else _with_watermark("📸 Evidence")
+
+        fields: list[tuple[str, str]] = [
+            ("chat_id", str(int(chat_id))),
+            ("caption", final_caption[:1000]),
+            ("parse_mode", "HTML"),
+        ]
+        if reply_to_message_id:
+            fields.append(("reply_to_message_id", str(int(reply_to_message_id))))
+        if message_thread_id:
+            fields.append(("message_thread_id", str(int(message_thread_id))))
+
+        parts: list[bytes] = []
+        for k, v in fields:
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+            )
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"{photo_path.name}\"\r\nContent-Type: image/png\r\n\r\n".encode("utf-8")
+            + file_bytes
+            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        )
+        body = b"".join(parts)
+
+        req = urllib.request.Request(
+            f"{self.base_url}/sendPhoto",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with self._lock:
+            try:
+                with urllib.request.urlopen(req, timeout=35) as resp:
+                    resp.read()
+            except Exception as exc:
+                _log_line(f"TG sendPhoto failed: {exc}", "warn")
+
 
 FLOW_ENGINE_JS = r"""
 (() => {
@@ -61,11 +331,11 @@ FLOW_ENGINE_JS = r"""
     speedMode: 'turbo',
     initialReports: 0,
     initialLoops: 0,
+    maxLoops: 0,
     autoStart: true
   };
   const HIGHLIGHT_CLICKS = false;
   const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
-  const ORIGINAL_TITLE = document.title || 'Facebook';
   const CELEBRITY_TARGET_URL = 'https://www.facebook.com/MetaPH';
 
   const SPEED_PRESETS = {
@@ -85,28 +355,10 @@ FLOW_ENGINE_JS = r"""
       metaRetypeDelay: 1800,
       stepTimeout: IS_MOBILE ? 15000 : 12000,
       optionalConfirmTicks: 2
-    },
-    balanced: {
-      poll: IS_MOBILE ? 130 : 100,
-      domDebounce: 45,
-      afterMenu: IS_MOBILE ? 220 : 160,
-      afterStep: IS_MOBILE ? 200 : 150,
-      afterAction: IS_MOBILE ? 300 : 220,
-      afterDone: IS_MOBILE ? 180 : 140,
-      afterInput: IS_MOBILE ? 500 : 380,
-      betweenReports: IS_MOBILE ? 400 : 300,
-      betweenLoops: IS_MOBILE ? 1000 : 800,
-      scrollInterval: IS_MOBILE ? 280 : 220,
-      scrollStep: 320,
-      metaConfirmWait: IS_MOBILE ? 600 : 480,
-      metaRetypeDelay: 2200,
-      stepTimeout: IS_MOBILE ? 20000 : 16000,
-      optionalConfirmTicks: 2
     }
   };
 
-  let currentSpeedMode = cfg.speedMode === 'balanced' ? 'balanced' : 'turbo';
-  const getSpeed = () => SPEED_PRESETS[currentSpeedMode] || SPEED_PRESETS.turbo;
+  const getSpeed = () => SPEED_PRESETS.turbo;
 
   const emitEvent = (payload) => {
     try {
@@ -114,10 +366,6 @@ FLOW_ENGINE_JS = r"""
         window.__chdsPyEvent(payload);
       }
     } catch {}
-  };
-
-  const logMsg = (text, level = 'info') => {
-    emitEvent({ type: 'log', message: text, level });
   };
 
   const normalizeText = (str) =>
@@ -149,13 +397,7 @@ FLOW_ENGINE_JS = r"""
   ].map(normalizeText);
 
   const PAGE_INPUT_LABELS_SET = toNormalizedSet([
-    'Facebook Page name or URL',
-    'Search for a Page',
-    'Search by name or URL',
-    'Type a name',
-    'Facebookページ名またはURL',
-    'Facebook पृष्ठको नाम वा URL',
-    'Facebook पेज का नाम या URL'
+    'Facebook Page name or URL', 'Search for a Page', 'Search by name or URL', 'Type a name'
   ]);
 
   const IGNORED_OPTION_TEXTS = new Set([
@@ -163,40 +405,33 @@ FLOW_ENGINE_JS = r"""
     'search', 'loading', 'no results', 'no results found'
   ]);
 
-  const CLOSE_LABELS_SET = toNormalizedSet([
-    'Close', '閉じる', 'बन्द गर्नुहोस्', 'बंद करें'
-  ]);
+  const CLOSE_LABELS_SET = toNormalizedSet(['Close', '閉じる']);
 
   const KEYWORDS = {
-    menu: [
-      'Profile settings see more options', 'See options', 'More',
-      'プロフィール設定のその他のオプションを見る', 'その他のオプション',
-      'その他のアクション', 'プロフィール設定のその他のオプション',
-      "प्रोफ़ाइल सेटिंग पर ले जाने वाला 'और विकल्प देखें' बटन"
-    ],
-    reportPage: ['Report Page', 'プロフィールを報告', 'प्रोफाइल रिपोर्ट गर्नुहोस्', 'प्रोफ़ाइल की रिपोर्ट करें'],
-    reportProfile: ['Report profile', 'プロフィールを報告', 'प्रोफाइल रिपोर्ट गर्नुहोस्', 'प्रोफ़ाइल की रिपोर्ट करें'],
-    somethingAboutPage: ['Something about this Page', 'このプロフィールに関すること', 'यो प्रोफाइलका बारेमा केही कुरा', 'इस प्रोफ़ाइल के बारे में कुछ जानकारी'],
-    somethingAboutProfile: ['Something about this profile', 'このプロフィールに関すること', 'यो प्रोफाइलका बारेमा केही कुरा', 'इस प्रोफ़ाइल के बारे में कुछ जानकारी'],
-    fakePage: ['Fake Page', '偽プロフィール', 'नक्कली प्रोफ़ाइल', 'फ़र्ज़ी प्रोफ़ाइल'],
-    fakeProfile: ['Fake profile', '偽プロフィール', 'नक्कली प्रोफ़ाइल', 'फ़र्ज़ी प्रोफ़ाइल'],
-    notRealPerson: ["They're not a real person", 'Not a real person', '実在しない人物である', 'उहाँ वास्तविक व्यक्ति होइन', 'ये कोई असली व्यक्ति नहीं है'],
-    me: ['Me', '自分', 'म', 'मैं'],
-    celebrity: ['A celebrity or public figure', 'Celebrity or public figure', 'A celebrity', '有名人・著名人', 'सेलिब्रेटी वा प्रसिद्ध व्यक्ति', 'सेलिब्रिटी या सार्वजनिक हस्ती'],
-    under18: ['Problem involving someone under 18', '18歳未満の人物が関わる問題', '18 वर्षभन्दा कम उमेरको कोही संलग्न भएको समस्या', 'यह 18 साल से कम उम्र के किसी व्यक्ति की समस्या से संबंधित है'],
-    physicalAbuse: ['Physical abuse', '身体的虐待', 'शारीरिक दुर्व्यवहार', 'यह शारीरिक दुर्व्यवहार से संबंधित है'],
-    bullyingOrHarassment: ['Bullying or harassment', 'いじめまたは嫌がらせ', 'बुलिङ वा उत्पीडन', 'बुलिंग या उत्पीड़न'],
-    violent: ['Violent, hateful or disturbing content', '暴力的、不快、または悪意があるコンテンツ', 'हिंसात्मक, घृणापूर्ण वा बाधा पुर्‍याउने सामग्री', 'इसमें हिंसक, नफ़रत फैलाने वाला या असहज करने वाला कंटेंट है'],
-    credibleThreat: ['Credible threat to safety', 'Credible threat', '信頼できる脅威', '脅迫', '暴力の脅威', '安全性への脅威', 'सुरक्षामा प्रमाणिक खतरा', 'यह सुरक्षा के लिए गंभीर खतरा है'],
-    terrorism: ['Seems like terrorism', 'Terrorism', 'テロリズムだと思われる', 'आतङ्कवाद जस्तो देखिन्छ', 'यह आतंकवाद जैसा लग रहा है'],
-    scamFraud: ['Scam, fraud or false information', '詐欺または虚偽の情報', 'स्क्याम, ठगी वा झुटो जानकारी', 'यह स्कैम, धोखाधड़ी या गलत जानकारी है'],
-    fraudOrScam: ['Fraud or scam', '詐欺行為', 'ठगी वा स्क्याम', 'धोखाधड़ी या स्कैम'],
+    menu: ['Profile settings see more options', 'See options', 'More'],
+    reportPage: ['Report Page', 'プロフィールを報告'],
+    reportProfile: ['Report profile', 'プロフィールを報告'],
+    somethingAboutPage: ['Something about this Page'],
+    somethingAboutProfile: ['Something about this profile'],
+    fakePage: ['Fake Page'],
+    fakeProfile: ['Fake profile'],
+    notRealPerson: ["They're not a real person", 'Not a real person'],
+    me: ['Me'],
+    celebrity: ['A celebrity or public figure', 'Celebrity or public figure', 'A celebrity'],
+    under18: ['Problem involving someone under 18'],
+    physicalAbuse: ['Physical abuse'],
+    bullyingOrHarassment: ['Bullying or harassment'],
+    violent: ['Violent, hateful or disturbing content'],
+    credibleThreat: ['Credible threat to safety', 'Credible threat'],
+    terrorism: ['Seems like terrorism', 'Terrorism'],
+    scamFraud: ['Scam, fraud or false information'],
+    fraudOrScam: ['Fraud or scam'],
     falseInfo: ['Sharing false information'],
-    spam: ['Spam', 'スパム', 'स्प्याम', 'स्पैम'],
-    somethingElse: ['Something else', 'अरू केही', 'कोई और समस्या है', 'その他', 'その他の問題', 'その他の理由'],
+    spam: ['Spam'],
+    somethingElse: ['Something else'],
     restrictedItems: ['Selling or promoting restricted items', 'Sale of regulated goods'],
     drugs: ['Drugs'],
-    addictiveDrugs: ['Highly addictive drugs like cocaine, heroin or fentanyl', 'Highly addictive drugs, like cocaine, heroin or fentanyl', 'Highly addictive drugs'],
+    addictiveDrugs: ['Highly addictive drugs like cocaine, heroin or fentanyl', 'Highly addictive drugs'],
     weapons: ['Weapons'],
     alcohol: ['Alcohol'],
     tobacco: ['Tobacco'],
@@ -204,11 +439,11 @@ FLOW_ENGINE_JS = r"""
     animals: ['Animals'],
     nudeThreatUnder18: ['Threatening to share my nude images'],
     sexualExploitationUnder18: ['Seems like sexual exploitation'],
-    adultContent: ['Adult content', '成人向けコンテンツ', 'वयस्क सामग्री', 'इसमें अश्लील कंटेंट है'],
-    adultProstitution: ['Seems like prostitution', '売春だと思われる', 'वेश्यावृत्ति जस्तो देखिन्छ', 'यह कंटेंट वेश्यावृत्ति जैसा लग रहा है'],
-    submit: ['Submit', 'Send', '送信', 'पेस गर्नुहोस्', 'सबमिट करें'],
-    next: ['Next', '次へ', 'अर्को', 'आगे बढ़ें'],
-    done: ['Done', '完了', 'सम्पन्न भयो', 'ओके']
+    adultContent: ['Adult content'],
+    adultProstitution: ['Seems like prostitution'],
+    submit: ['Submit', 'Send'],
+    next: ['Next'],
+    done: ['Done']
   };
 
   const KEYWORD_SETS = Object.fromEntries(
@@ -280,7 +515,6 @@ FLOW_ENGINE_JS = r"""
     ];
   };
 
-  let antiSleepAudio = null;
   let dieCheckInterval = null;
   let domObserver = null;
   let domWakeTimer = null;
@@ -292,6 +526,7 @@ FLOW_ENGINE_JS = r"""
   let sessionToken = 0;
   let totalReports = Math.max(0, Number(cfg.initialReports) || 0);
   let loopCount = Math.max(0, Number(cfg.initialLoops) || 0);
+  let maxLoopsLimit = Math.max(0, Number(cfg.maxLoops) || 0);
 
   const activeSleepResolvers = new Set();
   const domWaitResolvers = new Set();
@@ -370,9 +605,7 @@ FLOW_ENGINE_JS = r"""
     const raw = document.querySelectorAll(selector);
     if (!raw.length) return [];
     const visible = [];
-    for (let i = 0; i < raw.length; i++) {
-      if (isElementVisible(raw[i])) visible.push(raw[i]);
-    }
+    for (let i = 0; i < raw.length; i++) if (isElementVisible(raw[i])) visible.push(raw[i]);
     if (visible.length <= 1) return visible;
     return visible
       .map((node, index) => {
@@ -403,9 +636,7 @@ FLOW_ENGINE_JS = r"""
   function hasVisibleLoaderIn(root) {
     if (!root) return false;
     const nodes = root.querySelectorAll(LOADING_SELECTOR);
-    for (let i = 0; i < nodes.length; i++) {
-      if (isElementVisible(nodes[i])) return true;
-    }
+    for (let i = 0; i < nodes.length; i++) if (isElementVisible(nodes[i])) return true;
     return false;
   }
 
@@ -416,14 +647,10 @@ FLOW_ENGINE_JS = r"""
   }
 
   function isScopeLoadingOrBlank(scopeType) {
-    if (scopeType === 'document') {
-      return !document.body || (document.body.textContent || '').trim().length < 2;
-    }
+    if (scopeType === 'document') return !document.body || (document.body.textContent || '').trim().length < 2;
     const scopes = getActiveScopes(scopeType);
     if (!scopes.length) return true;
-    for (let i = 0; i < scopes.length; i++) {
-      if (!isContainerLoadingOrBlank(scopes[i])) return false;
-    }
+    for (let i = 0; i < scopes.length; i++) if (!isContainerLoadingOrBlank(scopes[i])) return false;
     return true;
   }
 
@@ -544,9 +771,7 @@ FLOW_ENGINE_JS = r"""
 
       if (!actionOnly) {
         const finalTarget = resolveClickableTarget(el, root);
-        if (finalTarget && isElementVisible(finalTarget) && !isElementDisabled(finalTarget)) {
-          fallbackMatches.push(finalTarget);
-        }
+        if (finalTarget && isElementVisible(finalTarget) && !isElementDisabled(finalTarget)) fallbackMatches.push(finalTarget);
       }
     }
 
@@ -554,19 +779,6 @@ FLOW_ENGINE_JS = r"""
       const unique = [...new Set(interactiveMatches)];
       return unique[unique.length - 1];
     }
-
-    if (actionOnly) {
-      const labeledButtons = root.querySelectorAll('button[aria-label], [role="button"][aria-label]');
-      for (let i = 0; i < labeledButtons.length; i++) {
-        const btn = labeledButtons[i];
-        const aria = normalizeText(btn.getAttribute('aria-label') || '');
-        if (!aria || !normalizedSet.has(aria) || !isElementVisible(btn) || isElementDisabled(btn)) continue;
-        if (btn.getBoundingClientRect().height > 120) continue;
-        const finalTarget = resolveClickableTarget(btn, root);
-        if (finalTarget && isElementVisible(finalTarget) && !isElementDisabled(finalTarget)) return finalTarget;
-      }
-    }
-
     if (fallbackMatches.length > 0) {
       const unique = [...new Set(fallbackMatches)];
       return unique[unique.length - 1];
@@ -611,9 +823,7 @@ FLOW_ENGINE_JS = r"""
         const input = inputs[j];
         const ariaLabel = normalizeText(input.getAttribute('aria-label') || '');
         const placeholder = normalizeText(input.getAttribute('placeholder') || '');
-        if ((PAGE_INPUT_LABELS_SET.has(ariaLabel) || PAGE_INPUT_LABELS_SET.has(placeholder)) && isElementVisible(input) && !isElementDisabled(input)) {
-          return input;
-        }
+        if ((PAGE_INPUT_LABELS_SET.has(ariaLabel) || PAGE_INPUT_LABELS_SET.has(placeholder)) && isElementVisible(input) && !isElementDisabled(input)) return input;
       }
       const fallbackInput = root.querySelector('input[role="combobox"], input[type="search"], input[type="text"], input:not([type])');
       if (fallbackInput && isElementVisible(fallbackInput) && !isElementDisabled(fallbackInput)) return fallbackInput;
@@ -630,13 +840,9 @@ FLOW_ENGINE_JS = r"""
     if (nativeSetter) nativeSetter.call(inputEl, value);
     else inputEl.value = value;
     if (inputEl._valueTracker) inputEl._valueTracker.setValue(lastValue);
-    try {
-      inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' }));
-    } catch {
-      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-    }
+    try { inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' })); }
+    catch { inputEl.dispatchEvent(new Event('input', { bubbles: true })); }
     inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    inputEl.dispatchEvent(new KeyboardEvent('keyup', { key: 'a', bubbles: true }));
     return true;
   }
 
@@ -692,32 +898,6 @@ FLOW_ENGINE_JS = r"""
       if (matchedRole) return matchedRole;
       const matchedRow = pickFirstOrderedCandidate(container.querySelectorAll('li, [role="button"], button, a[href], [tabindex="0"], [tabindex="-1"]'), inputEl, container);
       if (matchedRow) return matchedRow;
-      const avatarRows = [];
-      for (const img of container.querySelectorAll('img, svg image')) {
-        if (!isElementVisible(img)) continue;
-        const row = img.closest('[role="option"], [role="button"], li, a, button, [tabindex]') || img.parentElement?.parentElement;
-        if (row && container.contains(row)) avatarRows.push(row);
-      }
-      const matchedAvatar = pickFirstOrderedCandidate(avatarRows, inputEl, container);
-      if (matchedAvatar) return matchedAvatar;
-    }
-    const dialogs = getVisibleContainersOrdered('[role="dialog"]');
-    const inputRect = inputEl && isElementVisible(inputEl) ? inputEl.getBoundingClientRect() : null;
-    for (const dialog of dialogs) {
-      const rows = dialog.querySelectorAll('[role="option"], [role="button"], li, a, [tabindex="0"]');
-      const belowCandidates = [];
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        if (!isValidTypeaheadCandidate(row, inputEl)) continue;
-        const rect = row.getBoundingClientRect();
-        if (inputRect && rect.top < inputRect.bottom - 10) continue;
-        if (rect.width < 120) continue;
-        const txt = normalizeText(row.textContent || '');
-        if (!row.querySelector('img, svg image') && !txt.includes('meta')) continue;
-        belowCandidates.push(row);
-      }
-      const matchedDialogRow = pickFirstOrderedCandidate(belowCandidates, inputEl, dialog);
-      if (matchedDialogRow) return matchedDialogRow;
     }
     return null;
   }
@@ -749,7 +929,6 @@ FLOW_ENGINE_JS = r"""
       if (inputEl) {
         simulateClick(inputEl, false, true);
         await sleep(50, activeSession);
-        if (!isSessionAlive(activeSession)) return false;
         if (setReactInputValue(inputEl, step.inputData)) {
           await sleep(getSpeed().afterInput, activeSession);
           return true;
@@ -774,47 +953,21 @@ FLOW_ENGINE_JS = r"""
       const speed = getSpeed();
       const inputEl = findPageInputElement();
       const optionEl = findFirstTypeaheadOption(inputEl);
-
       if (optionEl) {
         clickAttempts++;
         simulateClick(optionEl, HIGHLIGHT_CLICKS, false);
-        if (await waitForTypeaheadConfirmation(inputEl, optionEl, speed.metaConfirmWait, activeSession)) {
-          await sleep(speed.afterStep, activeSession);
-          return true;
-        }
-        if (!isSessionAlive(activeSession)) return false;
-
-        const innerTarget = optionEl.querySelector('[role="button"], a, span, img');
-        if (innerTarget && innerTarget !== optionEl && isElementVisible(innerTarget)) {
-          simulateClick(innerTarget, false, false);
-          if (await waitForTypeaheadConfirmation(inputEl, optionEl, speed.metaConfirmWait, activeSession)) {
-            await sleep(speed.afterStep, activeSession);
-            return true;
-          }
-          if (!isSessionAlive(activeSession)) return false;
-        }
-
+        if (await waitForTypeaheadConfirmation(inputEl, optionEl, speed.metaConfirmWait, activeSession)) return true;
         if (clickAttempts >= 2 && inputEl && isElementVisible(inputEl)) {
           inputEl.focus();
-          inputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true, cancelable: true }));
+          inputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
           await sleep(90, activeSession);
-          inputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-          if (await waitForTypeaheadConfirmation(inputEl, optionEl, speed.metaConfirmWait, activeSession)) {
-            await sleep(speed.afterStep, activeSession);
-            return true;
-          }
-          if (!isSessionAlive(activeSession)) return false;
+          inputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          if (await waitForTypeaheadConfirmation(inputEl, optionEl, speed.metaConfirmWait, activeSession)) return true;
         }
-      } else {
-        if (isTypeaheadSelectionConfirmed(inputEl, null) && (!inputEl || Date.now() - startTs >= 700)) return true;
-        if (Date.now() - lastRetypeTs >= speed.metaRetypeDelay && inputEl && isElementVisible(inputEl)) {
-          const nextVal = toggleSlash ? `${baseUrl}/` : baseUrl;
-          toggleSlash = !toggleSlash;
-          setReactInputValue(inputEl, nextVal);
-          lastRetypeTs = Date.now();
-          await sleep(speed.afterInput, activeSession);
-          continue;
-        }
+      } else if (Date.now() - lastRetypeTs >= speed.metaRetypeDelay && inputEl && isElementVisible(inputEl)) {
+        setReactInputValue(inputEl, toggleSlash ? `${baseUrl}/` : baseUrl);
+        toggleSlash = !toggleSlash;
+        lastRetypeTs = Date.now();
       }
       await waitNextTick(speed.poll, activeSession);
     }
@@ -864,8 +1017,6 @@ FLOW_ENGINE_JS = r"""
     sessionToken++;
     wakeAllWaiters();
     stopObservers();
-    stopAntiSleep();
-    logMsg(`Target unavailable (${reason || 'unavailable'}). Capturing evidence & stopping.`, 'dead');
     emitEvent({ type: 'dead', reason: reason || 'unavailable', reports: totalReports, loops: loopCount });
     return true;
   }
@@ -885,12 +1036,10 @@ FLOW_ENGINE_JS = r"""
     lastDieCheckTs = 0;
     lastDieResult = null;
     if (checkAndHandleDie(true)) return;
-
     dieCheckInterval = setInterval(() => {
       if (!isRunning || isStopped) { stopObservers(); return; }
       checkAndHandleDie(true);
     }, 350);
-
     if (typeof MutationObserver === 'function' && document.body) {
       domObserver = new MutationObserver(() => {
         if (!isRunning || isStopped) { stopObservers(); return; }
@@ -903,44 +1052,8 @@ FLOW_ENGINE_JS = r"""
           }, getSpeed().domDebounce);
         }
       });
-      domObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['aria-disabled', 'disabled', 'aria-busy', 'style', 'class']
-      });
+      domObserver.observe(document.body, { childList: true, subtree: true, attributes: true });
     }
-  }
-
-  function createSilentAudio() {
-    try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return { play: () => Promise.resolve(), pause: () => {}, close: () => {} };
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      gain.gain.value = 0.0001;
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      return {
-        play: () => ctx.resume().catch(() => {}),
-        pause: () => ctx.suspend().catch(() => {}),
-        close: () => { try { osc.stop(); ctx.close().catch(() => {}); } catch {} }
-      };
-    } catch {
-      return { play: () => Promise.resolve(), pause: () => {}, close: () => {} };
-    }
-  }
-
-  function startAntiSleep() {
-    if (!antiSleepAudio) antiSleepAudio = createSilentAudio();
-    antiSleepAudio.play();
-  }
-
-  function stopAntiSleep() {
-    if (antiSleepAudio) antiSleepAudio.pause();
-    document.title = ORIGINAL_TITLE;
   }
 
   function locateStepElement(step) {
@@ -965,12 +1078,8 @@ FLOW_ENGINE_JS = r"""
       if (!dialog) return;
       const closeBtn = findExactInRoot(dialog, CLOSE_LABELS_SET, true, 16);
       if (closeBtn) simulateClick(closeBtn, false, true);
-      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
-      const deadline = Date.now() + 900;
-      while (Date.now() < deadline && isSessionAlive(activeSession)) {
-        if (!getTopmostVisibleContainer('[role="dialog"]')) return;
-        await waitNextTick(60, activeSession);
-      }
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await sleep(250, activeSession);
     }
   }
 
@@ -980,34 +1089,25 @@ FLOW_ENGINE_JS = r"""
     let nextVisibleStreak = 0;
     let atBottomStreak = 0;
     const startTs = Date.now();
-
     while (isSessionAlive(activeSession)) {
       if (checkAndHandleDie()) return null;
       const el = locateStepElement(step);
       if (el) return { element: el };
-
       const speed = getSpeed();
       if (isScopeLoadingOrBlank(step.scope || 'dialog')) {
         loadedSince = 0;
-        nextVisibleStreak = 0;
-        atBottomStreak = 0;
         if (Date.now() - startTs > speed.stepTimeout + 5000) return { timedOut: true };
         await waitNextTick(speed.poll, activeSession);
         continue;
       }
-
       if (!loadedSince) loadedSince = Date.now();
       if (Date.now() - loadedSince > speed.stepTimeout) return { timedOut: true };
-
       if (step.optional || step.canAdvanceToDone) {
         if (isAlreadyPastStep(step, nextStep)) {
           nextVisibleStreak++;
           if (nextVisibleStreak >= speed.optionalConfirmTicks) return { proceedToNext: true };
-        } else {
-          nextVisibleStreak = 0;
-        }
+        } else nextVisibleStreak = 0;
       }
-
       if (step.scrollable && Date.now() - loadedSince >= 140) {
         const now = Date.now();
         if (now - lastScrollTime >= speed.scrollInterval) {
@@ -1015,9 +1115,7 @@ FLOW_ENGINE_JS = r"""
           if (!scrollActiveDialog(speed.scrollStep)) {
             atBottomStreak++;
             if (atBottomStreak >= 2) { resetActiveDialogScroll(); atBottomStreak = 0; }
-          } else {
-            atBottomStreak = 0;
-          }
+          } else atBottomStreak = 0;
           continue;
         }
       }
@@ -1028,51 +1126,10 @@ FLOW_ENGINE_JS = r"""
 
   async function waitForPostClickTransition(step, nextStep, clickedEl, activeSession) {
     const speed = getSpeed();
-    if (step.special === 'menu') {
-      await sleep(speed.afterMenu, activeSession);
-      const deadline = Date.now() + 3500;
-      while (Date.now() < deadline && isSessionAlive(activeSession) && !checkAndHandleDie()) {
-        if (nextStep && locateStepElement(nextStep)) return;
-        if (!isScopeLoadingOrBlank('dropdown')) return;
-        await waitNextTick(speed.poll, activeSession);
-      }
-      return;
-    }
-    if (step.done) {
-      await sleep(speed.afterDone, activeSession);
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline && isSessionAlive(activeSession) && !checkAndHandleDie()) {
-        if (!getTopmostVisibleContainer('[role="dialog"]')) return;
-        await waitNextTick(speed.poll, activeSession);
-      }
-      return;
-    }
-    if (step.action) {
-      await sleep(speed.afterAction, activeSession);
-      const stepSet = step.keywordSet || toNormalizedSet(step.keywords);
-      const deadline = Date.now() + 2600;
-      while (Date.now() < deadline && isSessionAlive(activeSession) && !checkAndHandleDie()) {
-        const stillSameButton = clickedEl && clickedEl.isConnected && isElementVisible(clickedEl) && stepSet.has(normalizeText(clickedEl.textContent || ''));
-        const activeDialog = getTopmostVisibleContainer('[role="dialog"]');
-        const dialogBusy = activeDialog ? hasVisibleLoaderIn(activeDialog) : false;
-        if (!stillSameButton && !dialogBusy) return;
-        if (nextStep && !nextStep.special && !stillSameButton && locateStepElement(nextStep)) return;
-        await waitNextTick(speed.poll, activeSession);
-      }
-      return;
-    }
+    if (step.special === 'menu') { await sleep(speed.afterMenu, activeSession); return; }
+    if (step.done) { await sleep(speed.afterDone, activeSession); return; }
+    if (step.action) { await sleep(speed.afterAction, activeSession); return; }
     await sleep(speed.afterStep, activeSession);
-    const deadline = Date.now() + 2500;
-    while (Date.now() < deadline && isSessionAlive(activeSession) && !checkAndHandleDie()) {
-      const activeDialog = getTopmostVisibleContainer('[role="dialog"]');
-      const dialogBusy = activeDialog ? hasVisibleLoaderIn(activeDialog) : false;
-      if (!dialogBusy) {
-        if (!clickedEl || !clickedEl.isConnected || !isElementVisible(clickedEl)) return;
-        if (nextStep && locateStepElement(nextStep)) return;
-        if (Date.now() - (deadline - 2500) >= 220) return;
-      }
-      await waitNextTick(speed.poll, activeSession);
-    }
   }
 
   async function runReportFlow(flow, activeSession) {
@@ -1080,64 +1137,58 @@ FLOW_ENGINE_JS = r"""
       if (!isSessionAlive(activeSession) || checkAndHandleDie()) return false;
       const step = flow.steps[i];
       const nextStep = i + 1 < flow.steps.length ? flow.steps[i + 1] : null;
-
       if (step.special === 'input') {
         const ok = await runInputStep(step, activeSession);
         if (ok === 'timeout') { await closeStuckDialogs(activeSession); return false; }
-        if (!ok || !isSessionAlive(activeSession) || checkAndHandleDie()) return false;
+        if (!ok) return false;
         continue;
       }
       if (step.special === 'meta') {
         const ok = await runMetaSelectStep(step, activeSession);
         if (ok === 'timeout') { await closeStuckDialogs(activeSession); return false; }
-        if (!ok || !isSessionAlive(activeSession) || checkAndHandleDie()) return false;
+        if (!ok) return false;
         continue;
       }
-
       let clicked = false;
       while (!clicked && isSessionAlive(activeSession)) {
         if (checkAndHandleDie()) return false;
         const result = await waitForStepTarget(step, nextStep, activeSession);
         if (!result || !isSessionAlive(activeSession) || checkAndHandleDie()) return false;
-        if (result.timedOut) {
-          logMsg(`Skip "${flow.name}" (missing: ${step.name})`, 'warn');
-          await closeStuckDialogs(activeSession);
-          return false;
-        }
+        if (result.timedOut) { await closeStuckDialogs(activeSession); return false; }
         if (result.proceedToNext) { clicked = true; break; }
         clicked = simulateClick(result.element);
         if (clicked) await waitForPostClickTransition(step, nextStep, result.element, activeSession);
         else await waitNextTick(getSpeed().poll, activeSession);
       }
-      if (!isSessionAlive(activeSession) || checkAndHandleDie()) return false;
     }
-
     if (!isSessionAlive(activeSession) || checkAndHandleDie()) return false;
     totalReports += 1;
     emitEvent({ type: 'progress', reports: totalReports, loops: loopCount, flow: flow.name });
     return true;
   }
 
-  async function startEngine(selectedMode, speedMode) {
+  async function startEngine(selectedMode) {
     if (isRunning) return;
-    currentSpeedMode = speedMode === 'balanced' ? 'balanced' : 'turbo';
     sessionToken++;
     const activeSession = sessionToken;
     totalReports = Math.max(totalReports, Number(window.__CHDS_CONFIG__?.initialReports) || 0);
-    loopCount = Math.max(loopCount, Number(window.__CHDS_CONFIG__?.initialLoops) || 0);
+    loopCount = Math.max(0, Number(window.__CHDS_CONFIG__?.initialLoops) || 0);
+    maxLoopsLimit = Math.max(0, Number(window.__CHDS_CONFIG__?.maxLoops) || 0);
     isStopped = false;
     dieTriggered = false;
     isRunning = true;
 
-    startAntiSleep();
     startObservers();
     if (dieTriggered) return;
 
     const flows = buildFlowsForMode(selectedMode === 'profile' ? 'profile' : 'page');
-    logMsg(`Engine started (${selectedMode.toUpperCase()} | ${currentSpeedMode.toUpperCase()} | ${flows.length} flows)`, 'info');
     emitEvent({ type: 'progress', reports: totalReports, loops: loopCount, flow: 'ENGINE_START' });
 
     while (isSessionAlive(activeSession)) {
+      if (maxLoopsLimit > 0 && loopCount >= maxLoopsLimit) {
+        emitEvent({ type: 'loop_limit_reached', reports: totalReports, loops: loopCount, maxLoops: maxLoopsLimit });
+        break;
+      }
       for (let idx = 0; idx < flows.length; idx++) {
         if (!isSessionAlive(activeSession) || checkAndHandleDie()) break;
         await runReportFlow(flows[idx], activeSession);
@@ -1146,6 +1197,10 @@ FLOW_ENGINE_JS = r"""
       if (isSessionAlive(activeSession)) {
         loopCount += 1;
         emitEvent({ type: 'progress', reports: totalReports, loops: loopCount, flow: 'LOOP_DONE' });
+        if (maxLoopsLimit > 0 && loopCount >= maxLoopsLimit) {
+          emitEvent({ type: 'loop_limit_reached', reports: totalReports, loops: loopCount, maxLoops: maxLoopsLimit });
+          break;
+        }
         await sleep(getSpeed().betweenLoops, activeSession);
       }
     }
@@ -1153,12 +1208,9 @@ FLOW_ENGINE_JS = r"""
     stopObservers();
     if (!dieTriggered) {
       isRunning = false;
-      stopAntiSleep();
       emitEvent({ type: 'stopped', reports: totalReports, loops: loopCount });
     }
   }
-
-  window.__chdsStartEngine = startEngine;
 
   window.__chdsGetStats = () => ({
     reports: Math.max(0, Number(totalReports) || 0),
@@ -1166,107 +1218,19 @@ FLOW_ENGINE_JS = r"""
   });
 
   window.__chdsAutoReportCleanup = () => {
-    emitEvent({
-      type: 'stats_sync',
-      reports: Math.max(0, Number(totalReports) || 0),
-      loops: Math.max(0, Number(loopCount) || 0)
-    });
+    emitEvent({ type: 'stats_sync', reports: totalReports, loops: loopCount });
     isStopped = true;
     isRunning = false;
     dieTriggered = false;
     sessionToken++;
     wakeAllWaiters();
     stopObservers();
-    stopAntiSleep();
-    if (antiSleepAudio && typeof antiSleepAudio.close === 'function') antiSleepAudio.close();
   };
 
-  if (cfg.autoStart) {
-    startEngine(cfg.targetMode || 'page', cfg.speedMode || 'turbo');
-  }
+  if (cfg.autoStart) startEngine(cfg.targetMode || 'page');
 })();
 """
 
-
-# ══════════════════════════ logging ══════════════════════════
-
-def _log_line(msg: str, level: str = "info", label: str | None = None) -> None:
-    global _log_seq
-    ts = time.strftime("%H:%M:%S")
-    with _log_lock:
-        _log_seq += 1
-        seq = _log_seq
-        LOG_BUFFER.append({"seq": seq, "ts": ts, "level": level.lower(), "label": label, "message": msg})
-    prefix = f"[{label}] " if label else ""
-    print(f"[{ts}] [{level.upper():<7}] {prefix}{msg}", flush=True)
-
-
-class TelegramNotifier:
-    def __init__(self, token: str, chat_id: int) -> None:
-        self.token = token.strip()
-        self.chat_id = int(chat_id)
-        self.base_url = f"https://api.telegram.org/bot{self.token}" if self.token else ""
-        self._lock = threading.Lock()
-
-    def enabled(self) -> bool:
-        return bool(self.token and self.chat_id)
-
-    def send_message(self, text: str, parse_mode: str = "HTML") -> None:
-        if not self.enabled():
-            return
-        payload = json.dumps({
-            "chat_id": self.chat_id,
-            "text": text,
-            "parse_mode": parse_mode,
-            "disable_web_page_preview": True,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/sendMessage",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with self._lock:
-            try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    resp.read()
-            except Exception as exc:
-                _log_line(f"Telegram sendMessage failed: {exc}", "warn")
-
-    def send_photo(self, photo_path: Path, caption: str = "") -> None:
-        if not self.enabled() or not photo_path.exists():
-            return
-        boundary = f"----ChdsBoundary{int(time.time() * 1000)}"
-        parts: list[bytes] = [
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{self.chat_id}\r\n".encode()
-        ]
-        if caption:
-            parts.append(
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:1000]}\r\n".encode()
-            )
-            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n".encode())
-        parts.append(
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"{photo_path.name}\"\r\n"
-            f"Content-Type: image/png\r\n\r\n".encode()
-            + photo_path.read_bytes()
-            + b"\r\n"
-        )
-        parts.append(f"--{boundary}--\r\n".encode())
-        req = urllib.request.Request(
-            f"{self.base_url}/sendPhoto",
-            data=b"".join(parts),
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST",
-        )
-        with self._lock:
-            try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    resp.read()
-            except Exception as exc:
-                _log_line(f"Telegram sendPhoto failed: {exc}", "warn")
-
-
-# ══════════════════════════ browser helpers ══════════════════════════
 
 def is_snap_stub(path_str: str) -> bool:
     p = Path(path_str)
@@ -1277,7 +1241,7 @@ def is_snap_stub(path_str: str) -> bool:
             return True
         if p.stat().st_size < 32768:
             content = p.read_bytes().decode("utf-8", errors="ignore").lower()
-            if "chromium snap" in content or "requires the chromium snap" in content or "snapd" in content:
+            if "chromium snap" in content or "snapd" in content:
                 return True
     except OSError:
         return False
@@ -1289,7 +1253,7 @@ def find_browser_executable() -> str | None:
         env_path = os.environ.get(env_key, "").strip()
         if env_path and Path(env_path).exists() and not is_snap_stub(env_path):
             return env_path
-    candidates = [
+    for cand in (
         "/usr/bin/chromium",
         "/usr/bin/google-chrome",
         "/usr/bin/google-chrome-stable",
@@ -1297,8 +1261,7 @@ def find_browser_executable() -> str | None:
         "chromium",
         "google-chrome",
         "google-chrome-stable",
-    ]
-    for cand in candidates:
+    ):
         resolved = cand if "/" in cand else shutil.which(cand)
         if resolved and Path(resolved).exists() and not is_snap_stub(resolved):
             return resolved
@@ -1310,86 +1273,12 @@ def find_browser_executable() -> str | None:
             "chromium-*/chrome-linux*/headless_shell",
             "chromium_headless_shell-*/chrome-linux*/headless_shell",
         ):
-            for binary in sorted(root.glob(pattern), reverse=True):
+            matches = sorted(root.glob(pattern), reverse=True)
+            for binary in matches:
                 if binary.is_file() and os.access(binary, os.X_OK):
                     return str(binary)
     return None
 
-
-def _sanitize_same_site(val: Any) -> str | None:
-    if not isinstance(val, str):
-        return None
-    low = val.strip().lower()
-    if low in ("strict", "lax", "none"):
-        return {"strict": "Strict", "lax": "Lax", "none": "None"}[low]
-    return None
-
-
-def parse_cookies_input(raw: Any) -> list[dict[str, Any]]:
-    if isinstance(raw, list):
-        data = raw
-    else:
-        text = str(raw or "").strip()
-        if not text:
-            raise ValueError("Cookie input is empty.")
-        if text.startswith("["):
-            data = json.loads(text)
-        else:
-            parsed: list[dict[str, Any]] = []
-            for segment in text.replace("\n", ";").split(";"):
-                part = segment.strip()
-                if not part or "=" not in part:
-                    continue
-                name, value = part.split("=", 1)
-                if name.strip():
-                    parsed.append({"name": name.strip(), "value": value.strip(), "domain": ".facebook.com", "path": "/"})
-            if not parsed:
-                raise ValueError("Could not parse any key=value cookies.")
-            return parsed
-    if not isinstance(data, list) or not data:
-        raise ValueError("JSON cookie list must be a non-empty array.")
-    normalized: list[dict[str, Any]] = []
-    for item in data:
-        if not isinstance(item, dict) or "name" not in item or "value" not in item:
-            continue
-        cookie: dict[str, Any] = {
-            "name": str(item["name"]).strip(),
-            "value": str(item["value"]).strip(),
-            "path": str(item.get("path") or "/"),
-        }
-        if item.get("domain"):
-            cookie["domain"] = str(item["domain"]).strip()
-        elif item.get("url"):
-            cookie["url"] = str(item["url"]).strip()
-        else:
-            cookie["domain"] = ".facebook.com"
-        if isinstance(item.get("httpOnly"), bool):
-            cookie["httpOnly"] = item["httpOnly"]
-        if isinstance(item.get("secure"), bool):
-            cookie["secure"] = item["secure"]
-        if isinstance(item.get("expires"), (int, float)) and item["expires"] > 0:
-            cookie["expires"] = float(item["expires"])
-        same_site = _sanitize_same_site(item.get("sameSite"))
-        if same_site:
-            cookie["sameSite"] = same_site
-        normalized.append(cookie)
-    if not normalized:
-        raise ValueError("No valid cookie objects found.")
-    return normalized
-
-
-def normalize_target_url(raw_url: str) -> str:
-    url = (raw_url or "").strip()
-    if not url:
-        raise ValueError("Target URL is required.")
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
-    if not urlparse(url).netloc:
-        raise ValueError("Invalid Target URL.")
-    return url
-
-
-# ══════════════════════════ store ══════════════════════════
 
 @dataclass
 class CookieAccount:
@@ -1400,16 +1289,83 @@ class CookieAccount:
     is_dead: bool = False
     reports: int = 0
     loops: int = 0
-    target_stats: dict[str, dict[str, int]] = field(default_factory=dict)
-    evidence: list[str] = field(default_factory=list)
+
+
+def _sanitize_cookies(cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for item in cookies:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        value = str(item.get("value") or "").strip()
+        if not name:
+            continue
+        domain = str(item.get("domain") or ".facebook.com").strip() or ".facebook.com"
+        path = str(item.get("path") or "/").strip() or "/"
+        cookie: dict[str, Any] = {
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": path,
+        }
+        if isinstance(item.get("httpOnly"), bool):
+            cookie["httpOnly"] = item["httpOnly"]
+        if isinstance(item.get("secure"), bool):
+            cookie["secure"] = item["secure"]
+        same_site = str(item.get("sameSite") or "").strip().lower()
+        if same_site in ("strict", "lax", "none"):
+            cookie["sameSite"] = same_site.capitalize() if same_site != "none" else "None"
+        exp = item.get("expires")
+        if isinstance(exp, (int, float)) and exp > 0:
+            cookie["expires"] = float(exp)
+        cleaned.append(cookie)
+    return cleaned
+
+
+def parse_cookies_input(raw_text: str) -> list[dict[str, Any]]:
+    text = raw_text.strip()
+    if not text:
+        raise ValueError("Cookie input is empty.")
+    if text.startswith("["):
+        data = json.loads(text)
+        if not isinstance(data, list) or not data:
+            raise ValueError("JSON cookie list must be non-empty.")
+        normalized = _sanitize_cookies(data)
+        if not normalized:
+            raise ValueError("No valid cookies found in JSON.")
+        return normalized
+    parsed: list[dict[str, Any]] = []
+    for seg in text.replace("\n", ";").split(";"):
+        part = seg.strip()
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        if name.strip():
+            parsed.append({"name": name.strip(), "value": value.strip(), "domain": ".facebook.com", "path": "/"})
+    if not parsed:
+        raise ValueError("Could not parse key=value cookies.")
+    return parsed
+
+
+def normalize_target_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    if not url:
+        raise ValueError("Target URL is required.")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        raise ValueError("Invalid Target URL.")
+    return url
 
 
 class AccountStore:
-    def __init__(self, path: Path = COOKIES_FILE) -> None:
+    def __init__(self, path: Path = COOKIES_STORE_PATH) -> None:
         self.path = path
         self.accounts: list[CookieAccount] = []
         self._counter = 0
-        self._lock = threading.Lock()
+        self.lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self.load()
 
     def _next_id(self) -> str:
@@ -1417,76 +1373,37 @@ class AccountStore:
         return f"acc_{self._counter}"
 
     def load(self) -> None:
-        with self._lock:
+        with self.lock:
             self.accounts.clear()
             self._counter = 0
             if not self.path.exists():
-                _log_line(f"{self.path.name} not found — starting empty.", "warn")
                 return
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                _log_line(f"Could not read {self.path.name}: {exc}", "error")
+            except Exception:
                 return
-
-            if isinstance(raw, list) and raw and all(isinstance(i, dict) and "name" in i for i in raw):
-                try:
-                    cookies = parse_cookies_input(raw)
-                except Exception as exc:
-                    _log_line(f"Invalid cookies in {self.path.name}: {exc}", "error")
-                    return
-                c_user = next((c["value"] for c in cookies if c["name"] == "c_user"), "")
-                acc_id = self._next_id()
-                self.accounts.append(
-                    CookieAccount(
-                        account_id=acc_id,
-                        label=f"FB ({c_user})" if c_user else acc_id,
-                        cookies=cookies,
-                    )
-                )
-                _log_line(f"Loaded 1 account from {self.path.name} ({len(cookies)} cookies).", "ok")
-                return
-
             if not isinstance(raw, list):
-                _log_line(f"{self.path.name} must contain a JSON array.", "error")
                 return
-
             for item in raw:
                 if not isinstance(item, dict):
                     continue
                 acc_id = str(item.get("account_id") or self._next_id())
                 if "_" in acc_id and acc_id.split("_")[-1].isdigit():
                     self._counter = max(self._counter, int(acc_id.split("_")[-1]))
-                tstats: dict[str, dict[str, int]] = {}
-                if isinstance(item.get("target_stats"), dict):
-                    for k, v in item["target_stats"].items():
-                        if isinstance(v, dict):
-                            tstats[str(k)] = {
-                                "reports": max(0, int(v.get("reports", 0) or 0)),
-                                "loops": max(0, int(v.get("loops", 0) or 0)),
-                            }
-                try:
-                    cookies = parse_cookies_input(item.get("cookies") or [])
-                except Exception:
-                    cookies = []
-                is_dead = bool(item.get("is_dead", False))
                 self.accounts.append(
                     CookieAccount(
                         account_id=acc_id,
                         label=str(item.get("label") or acc_id),
-                        cookies=cookies,
-                        status="Stopped" if is_dead else str(item.get("status") or "Stored"),
-                        is_dead=is_dead,
+                        cookies=_sanitize_cookies(list(item.get("cookies") or [])),
+                        status=str(item.get("status") or "Stored"),
+                        is_dead=bool(item.get("is_dead", False)),
                         reports=max(0, int(item.get("reports", 0) or 0)),
                         loops=max(0, int(item.get("loops", 0) or 0)),
-                        target_stats=tstats,
-                        evidence=[str(x) for x in (item.get("evidence") or [])],
                     )
                 )
-            _log_line(f"Loaded {len(self.accounts)} account(s) from {self.path.name}.", "ok")
 
     def save(self) -> None:
-        with self._lock:
+        with self.lock:
             payload = [
                 {
                     "account_id": a.account_id,
@@ -1496,92 +1413,228 @@ class AccountStore:
                     "is_dead": a.is_dead,
                     "reports": a.reports,
                     "loops": a.loops,
-                    "target_stats": a.target_stats,
-                    "evidence": a.evidence[-20:],
                 }
                 for a in self.accounts
             ]
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = self.path.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-                tmp.replace(self.path)
-            except Exception as exc:
-                _log_line(f"Save failed: {exc}", "error")
+        _atomic_write_json(self.path, payload, self._io_lock)
 
-    def add(self, raw: Any, label: str = "") -> CookieAccount:
-        cookies = parse_cookies_input(raw)
-        acc_id = self._next_id()
-        c_user = next((c["value"] for c in cookies if c["name"] == "c_user"), "")
-        acc = CookieAccount(
-            account_id=acc_id,
-            label=label.strip() or (f"FB ({c_user})" if c_user else acc_id),
-            cookies=cookies,
-        )
-        with self._lock:
+    def add_cookie(self, raw_cookie_text: str, custom_label: str = "") -> CookieAccount:
+        cookies = parse_cookies_input(raw_cookie_text)
+        with self.lock:
+            acc_id = self._next_id()
+            c_user = next((c["value"] for c in cookies if c["name"] == "c_user"), "")
+            label = custom_label.strip() or (f"FB ({c_user})" if c_user else f"Account #{self._counter}")
+            acc = CookieAccount(account_id=acc_id, label=label, cookies=cookies)
             self.accounts.append(acc)
         self.save()
         return acc
 
-    def remove(self, ids: list[str]) -> int:
-        wanted = set(ids)
-        with self._lock:
-            before = len(self.accounts)
-            self.accounts = [a for a in self.accounts if a.account_id not in wanted]
+    def update_status(self, account_id: str, status: str) -> None:
+        with self.lock:
+            for acc in self.accounts:
+                if acc.account_id == account_id:
+                    acc.status = status
+                    break
         self.save()
-        return before - len(self.accounts)
 
-    def find(self, account_id: str | None) -> CookieAccount | None:
-        if not account_id:
-            return None
-        for acc in self.accounts:
-            if acc.account_id == account_id:
-                return acc
-        return None
+    def remove(self, account_id: str) -> int:
+        with self.lock:
+            before = len(self.accounts)
+            self.accounts = [a for a in self.accounts if a.account_id != account_id]
+            removed = before - len(self.accounts)
+        self.save()
+        return removed
 
-    def select(self, ids: Any) -> list[CookieAccount]:
-        if not ids:
+    def snapshot(self) -> list[CookieAccount]:
+        with self.lock:
             return list(self.accounts)
-        wanted = set(ids)
-        return [a for a in self.accounts if a.account_id in wanted]
 
 
-# ══════════════════════════ worker ══════════════════════════
+class BotStateStore:
+    def __init__(self, path: Path = STATE_STORE_PATH) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self._io_lock = threading.Lock()
+        self.users: dict[str, dict[str, Any]] = {}
+        self.load()
+
+    def load(self) -> None:
+        with self.lock:
+            self.users = {}
+            if not self.path.exists():
+                return
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("users"), dict):
+                    self.users = data["users"]
+            except Exception:
+                self.users = {}
+
+    def save(self) -> None:
+        with self.lock:
+            payload = {"users": self.users}
+        _atomic_write_json(self.path, payload, self._io_lock)
+
+    def _new_user_entry(self, uid: int, name: str = "", username: str = "", status: str = "pending") -> dict[str, Any]:
+        return {
+            "uid": uid,
+            "name": name or f"User {uid}",
+            "username": username,
+            "status": status,
+            "deleted_accounts": 0,
+            "reports_sent": 0,
+            "loops_completed": 0,
+            "last_report_end_ts": 0.0,
+            "last_approval_notify_ts": 0.0,
+        }
+
+    def ensure_user(self, uid: int, name: str = "", username: str = "", default_status: str = "pending") -> tuple[dict[str, Any], bool]:
+        key = str(uid)
+        created = False
+        with self.lock:
+            if key not in self.users:
+                created = True
+                status = "approved" if (uid == TG_ADMIN_UID or uid in ENV_ALLOWED_UIDS) else default_status
+                self.users[key] = self._new_user_entry(uid, name, username, status)
+            else:
+                entry = self.users[key]
+                if name:
+                    entry["name"] = name
+                if username:
+                    entry["username"] = username
+                if uid == TG_ADMIN_UID or uid in ENV_ALLOWED_UIDS:
+                    entry["status"] = "approved"
+            entry_copy = dict(self.users[key])
+        if created:
+            self.save()
+        return entry_copy, created
+
+    def claim_approval_notify(self, uid: int) -> bool:
+        key = str(uid)
+        now = time.time()
+        with self.lock:
+            entry = self.users.setdefault(key, self._new_user_entry(uid, status="pending"))
+            last_ts = float(entry.get("last_approval_notify_ts", 0.0) or 0.0)
+            if (now - last_ts) < APPROVAL_NOTIFY_COOLDOWN:
+                return False
+            entry["last_approval_notify_ts"] = now
+        self.save()
+        return True
+
+    def set_user_status(self, uid: int, status: str) -> dict[str, Any]:
+        key = str(uid)
+        with self.lock:
+            entry = self.users.get(key)
+            if not entry:
+                entry = self._new_user_entry(uid, status=status)
+                self.users[key] = entry
+            else:
+                entry["status"] = status
+            copy = dict(entry)
+        self.save()
+        return copy
+
+    def get_cooldown_remaining(self, uid: int, is_admin: bool) -> int:
+        if is_admin:
+            return 0
+        key = str(uid)
+        with self.lock:
+            last_end = float(self.users.get(key, {}).get("last_report_end_ts", 0.0) or 0.0)
+        rem = int(REPORT_COOLDOWN_SECONDS - (time.time() - last_end))
+        return max(0, rem)
+
+    def mark_report_ended(self, uid: int) -> None:
+        key = str(uid)
+        with self.lock:
+            entry = self.users.setdefault(key, self._new_user_entry(uid, status="approved"))
+            entry["last_report_end_ts"] = time.time()
+        self.save()
+
+    def record_report(self, uid: int) -> None:
+        key = str(uid)
+        with self.lock:
+            entry = self.users.setdefault(key, self._new_user_entry(uid, status="approved"))
+            entry["reports_sent"] = int(entry.get("reports_sent", 0) or 0) + 1
+        self.save()
+
+    def record_loop(self, uid: int) -> None:
+        key = str(uid)
+        with self.lock:
+            entry = self.users.setdefault(key, self._new_user_entry(uid, status="approved"))
+            entry["loops_completed"] = int(entry.get("loops_completed", 0) or 0) + 1
+        self.save()
+
+    def record_deleted_account(self, uid: int) -> None:
+        key = str(uid)
+        with self.lock:
+            entry = self.users.setdefault(key, self._new_user_entry(uid, status="approved"))
+            entry["deleted_accounts"] = int(entry.get("deleted_accounts", 0) or 0) + 1
+        self.save()
+
+    def leaderboard(self) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = [dict(v) for v in self.users.values() if v.get("status") == "approved"]
+        rows.sort(
+            key=lambda r: (
+                int(r.get("deleted_accounts", 0) or 0),
+                int(r.get("reports_sent", 0) or 0),
+            ),
+            reverse=True,
+        )
+        return rows
+
 
 @dataclass
 class AccountWorker:
     account_id: str
     label: str
     cookies: list[dict[str, Any]]
-    ui_queue: queue.Queue
-    tg: TelegramNotifier
+    ui_queue: queue.Queue[dict[str, Any]]
+    tg: TelegramBotClient
+    chat_id: int
+    user_name: str
+    target_mode: str
+    target_url: str
+    max_loops: int
+    browser_semaphore: threading.BoundedSemaphore
     executable_path: str | None = None
-    initial_reports: int = 0
-    initial_loops: int = 0
-    cmd_queue: queue.Queue = field(default_factory=queue.Queue)
+    reply_to_message_id: int | None = None
+    message_thread_id: int | None = None
     stop_event: threading.Event = field(default_factory=threading.Event)
-    _epoch_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-    _command_epoch: int = field(default=0, repr=False)
+    dead_evidence_lock: threading.Lock = field(default_factory=threading.Lock)
+    dead_evidence_sent: threading.Event = field(default_factory=threading.Event)
+    mode: str = "attack"
     thread: threading.Thread = field(init=False)
+    _sem_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _sem_acquired: bool = field(default=False, init=False, repr=False)
+    _dead_owner: bool = field(default=False, init=False, repr=False)
+    _dead_reason: str = field(default="", init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self.thread = threading.Thread(target=self._run, name=f"pw-{self.account_id}", daemon=True)
+        self.thread = threading.Thread(target=self._run, name=f"pw-{self.account_id}-{self.chat_id}", daemon=True)
         self.thread.start()
 
     def _emit(self, payload: dict[str, Any]) -> None:
         self.ui_queue.put({**payload, "account_id": self.account_id})
 
-    def send(self, cmd: str, data: Any = None, interrupt_running: bool = False) -> None:
-        with self._epoch_lock:
-            if interrupt_running:
-                self._command_epoch += 1
-                self.stop_event.set()
-            epoch = self._command_epoch
-        self.cmd_queue.put((cmd, data, epoch))
+    def cancel(self) -> None:
+        self.stop_event.set()
 
-    def _current_epoch(self) -> int:
-        with self._epoch_lock:
-            return self._command_epoch
+    def _acquire_slot(self, timeout: float = 180.0) -> bool:
+        ok = self.browser_semaphore.acquire(timeout=timeout)
+        if ok:
+            with self._sem_lock:
+                self._sem_acquired = True
+        return ok
+
+    def _release_slot(self) -> None:
+        with self._sem_lock:
+            if self._sem_acquired:
+                self._sem_acquired = False
+                try:
+                    self.browser_semaphore.release()
+                except Exception:
+                    pass
 
     def _take_screenshot(self, pg: Page | None, tag: str) -> Path | None:
         if pg is None:
@@ -1590,636 +1643,984 @@ class AccountWorker:
             if pg.is_closed():
                 return None
             SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-            out = SCREENSHOTS_DIR / f"{self.account_id}_{int(time.time())}_{tag}.png"
+            out = SCREENSHOTS_DIR / f"{self.account_id}_{self.chat_id}_{int(time.time() * 1000)}_{tag}.png"
             pg.screenshot(path=str(out), full_page=False, timeout=15000)
-            return out
-        except Exception as exc:
-            _log_line(f"Screenshot failed ({tag}): {exc}", "warn", self.label)
+            return out if out.exists() else None
+        except Exception:
             return None
 
+    def _detect_login_state(self, context: BrowserContext, page: Page) -> tuple[bool, str]:
+        url_now = (page.url or "").strip()
+        url_low = url_now.lower()
+        body_txt = ""
+        try:
+            body_txt = (page.inner_text("body") or "").lower()
+        except Exception:
+            body_txt = ""
+
+        has_c_user = False
+        try:
+            ctx_cookies = context.cookies([FACEBOOK_HOME_URL])
+            has_c_user = any(str(c.get("name") or "") == "c_user" and str(c.get("value") or "").strip() for c in ctx_cookies)
+        except Exception:
+            has_c_user = any(str(c.get("name") or "") == "c_user" and str(c.get("value") or "").strip() for c in self.cookies)
+
+        has_login_form = False
+        try:
+            has_login_form = page.locator("input[name='email'], input[name='pass']").count() > 0
+        except Exception:
+            has_login_form = False
+
+        if "checkpoint" in url_low:
+            return False, "Checkpoint / Security Lock"
+        if "/login" in url_low or "login.php" in url_low or "/recover" in url_low:
+            return False, "Redirected to Login"
+        if not has_c_user:
+            return False, "Missing c_user Cookie"
+        if has_login_form or "log in or sign up" in body_txt or "create new account" in body_txt:
+            return False, "Login Form Detected"
+        return True, "Logged In"
+
     def _run(self) -> None:
+        if not self._acquire_slot(timeout=180.0):
+            self._emit({"type": "log", "message": "Worker queue timeout (server busy).", "level": "warn"})
+            return
+
         pw: Playwright | None = None
         browser: Browser | None = None
         context: BrowserContext | None = None
         page: Page | None = None
-        reports_seen = max(0, int(self.initial_reports))
-        loops_seen = max(0, int(self.initial_loops))
-        active_attack_epoch = 0
-        current_target_url = ""
-        target_start_reports = 0
-        target_start_loops = 0
-        is_attacking = False
-        shutdown_requested = False
-
-        def sync_stats(pg: Page | None) -> None:
-            nonlocal reports_seen, loops_seen
-            if pg is None:
-                return
-            try:
-                if not pg.is_closed():
-                    stats = pg.evaluate(
-                        "() => typeof window.__chdsGetStats === 'function' ? window.__chdsGetStats() : null"
-                    )
-                    if isinstance(stats, dict):
-                        reports_seen = max(reports_seen, int(stats.get("reports", 0) or 0))
-                        loops_seen = max(loops_seen, int(stats.get("loops", 0) or 0))
-            except Exception:
-                pass
-
-        def cleanup_js(pg: Page | None) -> None:
-            if pg is None:
-                return
-            sync_stats(pg)
-            try:
-                if not pg.is_closed():
-                    pg.evaluate(
-                        "() => { if (typeof window.__chdsAutoReportCleanup === 'function') window.__chdsAutoReportCleanup(); }"
-                    )
-            except Exception:
-                pass
-
-        def launch_browser() -> None:
-            nonlocal browser, context, page
-            if pw is None:
-                raise RuntimeError("Playwright not initialized.")
-            if context is not None:
-                try:
-                    context.close()
-                except Exception:
-                    pass
-                context = None
-                page = None
-            if browser is not None:
-                try:
-                    browser.close()
-                except Exception:
-                    pass
-                browser = None
-            kwargs: dict[str, Any] = {
-                "headless": True,
-                "args": [
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-            }
-            exe = self.executable_path
-            if exe and Path(exe).exists() and not is_snap_stub(exe):
-                kwargs["executable_path"] = exe
-            try:
-                browser = pw.chromium.launch(**kwargs)
-            except Exception:
-                if "executable_path" in kwargs:
-                    kwargs.pop("executable_path")
-                    browser = pw.chromium.launch(**kwargs)
-                else:
-                    raise
-
-        def ensure_context() -> tuple[BrowserContext, Page]:
-            nonlocal context, page
-            if browser is None:
-                launch_browser()
-            assert browser is not None
-            alive = False
-            if context is not None and page is not None:
-                try:
-                    alive = not page.is_closed()
-                except Exception:
-                    alive = False
-            if not alive:
-                if context is not None:
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
-                context = browser.new_context(viewport={"width": 1280, "height": 820})
-                if self.cookies:
-                    context.add_cookies(self.cookies)
-                page = context.new_page()
-                page.set_default_timeout(20000)
-
-                def on_event(_src: Any, event: dict[str, Any]) -> None:
-                    nonlocal reports_seen, loops_seen, is_attacking
-                    if not isinstance(event, dict):
-                        return
-                    ev = dict(event)
-                    if "reports" in ev:
-                        reports_seen = max(reports_seen, int(ev["reports"] or 0))
-                        ev["reports"] = reports_seen
-                    if "loops" in ev:
-                        loops_seen = max(loops_seen, int(ev["loops"] or 0))
-                        ev["loops"] = loops_seen
-                    if ev.get("type") == "stats_sync":
-                        return
-                    if self._current_epoch() != active_attack_epoch or self.stop_event.is_set():
-                        return
-                    if ev.get("type") in ("dead", "stopped"):
-                        is_attacking = False
-                    ev["target_url"] = current_target_url
-                    ev["target_reports"] = max(0, reports_seen - target_start_reports)
-                    ev["target_loops"] = max(0, loops_seen - target_start_loops)
-                    self._emit(ev)
-                    if ev.get("type") == "dead":
-                        self.cmd_queue.put(("dead_sequence", {
-                            "reason": str(ev.get("reason") or "unavailable"),
-                            "target_url": current_target_url,
-                            "target_reports": ev["target_reports"],
-                            "target_loops": ev["target_loops"],
-                        }, active_attack_epoch))
-
-                page.expose_binding("__chdsPyEvent", on_event)
-            assert context is not None and page is not None
-            return context, page
-
-        def run_attack(pg: Page, params: dict[str, Any], epoch: int) -> None:
-            nonlocal reports_seen, loops_seen, is_attacking, active_attack_epoch
-            nonlocal current_target_url, target_start_reports, target_start_loops
-            active_attack_epoch = epoch
-            is_attacking = True
-            cleanup_js(pg)
-            current_target_url = str(params["target_url"])
-            target_mode = str(params["target_mode"])
-            speed_mode = str(params.get("speed_mode", "turbo"))
-            reports_seen = max(reports_seen, int(params.get("reports", reports_seen)))
-            loops_seen = max(loops_seen, int(params.get("loops", loops_seen)))
-            target_start_reports = max(0, int(params.get("target_base_reports", 0) or 0))
-            target_start_loops = max(0, int(params.get("target_base_loops", 0) or 0))
-            self._emit({
-                "type": "account_status",
-                "status": f"Attacking ({target_mode.upper()} | {speed_mode.upper()})",
-                "dead": False,
-                "reports": reports_seen,
-                "loops": loops_seen,
-                "target_url": current_target_url,
-                "target_reports": target_start_reports,
-                "target_loops": target_start_loops,
-            })
-            pg.goto(current_target_url, wait_until="domcontentloaded", timeout=35000)
-            if self.stop_event.is_set() or pg.is_closed() or epoch != self._current_epoch():
-                is_attacking = False
-                return
-            pg.evaluate(
-                """([mode, spd, rep, lp]) => {
-                    window.__CHDS_CONFIG__ = {targetMode: mode, speedMode: spd,
-                        initialReports: rep, initialLoops: lp, autoStart: true};
-                }""",
-                [target_mode, speed_mode, reports_seen, loops_seen],
-            )
-            pg.evaluate(FLOW_ENGINE_JS)
 
         try:
             with sync_playwright() as p:
                 pw = p
-                launch_browser()
+                launch_kwargs: dict[str, Any] = {
+                    "headless": True,
+                    "args": [
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--disable-blink-features=AutomationControlled",
+                        "--renderer-process-limit=1",
+                    ],
+                }
+                if self.executable_path and Path(self.executable_path).exists() and not is_snap_stub(self.executable_path):
+                    launch_kwargs["executable_path"] = self.executable_path
 
-                while True:
+                try:
+                    browser = pw.chromium.launch(**launch_kwargs)
+                except Exception:
+                    launch_kwargs.pop("executable_path", None)
+                    browser = pw.chromium.launch(**launch_kwargs)
+
+                context = browser.new_context(viewport={"width": 1280, "height": 820})
+                if self.cookies:
                     try:
-                        cmd, data, epoch = self.cmd_queue.get(timeout=0.5)
-                    except queue.Empty:
-                        if page is not None and not page.is_closed() and is_attacking:
+                        context.add_cookies(_sanitize_cookies(self.cookies))
+                    except Exception as exc:
+                        _log_line(f"Cookie load warning ({self.account_id}): {exc}", "warn")
+                page = context.new_page()
+                page.set_default_timeout(20000)
+
+                if self.mode == "login":
+                    shot_path: Path | None = None
+                    logged_in = False
+                    reason = "Unknown"
+                    try:
+                        page.goto(FACEBOOK_HOME_URL, wait_until="domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(1200)
+                        logged_in, reason = self._detect_login_state(context, page)
+                    except Exception as exc:
+                        logged_in = False
+                        reason = f"Navigation Error: {exc}"
+                    finally:
+                        shot_path = self._take_screenshot(page, "login_check")
+                        if shot_path:
                             try:
-                                page.wait_for_timeout(100)
-                            except Exception:
-                                pass
-                        continue
-
-                    if cmd == "shutdown":
-                        shutdown_requested = True
-                        cleanup_js(page)
-                        break
-
-                    if cmd == "dead_sequence":
-                        if epoch != active_attack_epoch or epoch != self._current_epoch() or shutdown_requested:
-                            continue
-                        d = data if isinstance(data, dict) else {}
-                        reason = str(d.get("reason") or "unavailable")
-                        target_url = str(d.get("target_url") or current_target_url)
-                        tr = int(d.get("target_reports", 0) or 0)
-                        tl = int(d.get("target_loops", 0) or 0)
-
-                        shot1 = self._take_screenshot(page, "shot_1")
-                        if shot1:
-                            self._emit({"type": "evidence", "path": shot1.name})
-                            self.tg.send_photo(shot1, caption=f"📸 <b>Evidence (1/2)</b>\n• State: <code>{reason}</code>\n• URL: <code>{target_url}</code>")
-                        try:
-                            if page is not None and not page.is_closed():
-                                page.reload(wait_until="domcontentloaded", timeout=25000)
-                                page.wait_for_timeout(1200)
-                        except Exception as exc:
-                            _log_line(f"Auto-refresh note: {exc}", "stopped", self.label)
-                        shot2 = self._take_screenshot(page, "shot_2")
-                        if shot2:
-                            self._emit({"type": "evidence", "path": shot2.name})
-                            self.tg.send_photo(shot2, caption=f"📸 <b>Evidence (2/2)</b>\n• State: <code>content isn't available</code>\n• URL: <code>{target_url}</code>")
-
-                        self.tg.send_message(
-                            f"💀 <b>Target Is Deleted</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-                            f"• <b>URL:</b> <code>{target_url}</code>\n• <b>Reason:</b> <code>{reason}</code>"
-                        )
-                        self._emit({
-                            "type": "account_status", "status": "Stopped", "dead": True,
-                            "reports": reports_seen, "loops": loops_seen,
-                            "target_url": target_url, "target_reports": tr, "target_loops": tl,
-                        })
-                        self._emit({"type": "log", "message": f"Target Is Deleted | URL: {target_url}", "level": "stopped"})
-                        shutdown_requested = True
-                        break
-
-                    self.stop_event.clear()
-                    try:
-                        if cmd == "login":
-                            is_attacking = False
-                            _, pg = ensure_context()
-                            cleanup_js(pg)
-                            pg.goto(FACEBOOK_HOME_URL, wait_until="domcontentloaded", timeout=30000)
-                            self._emit({"type": "account_status", "status": "Logged In", "dead": False,
-                                        "reports": reports_seen, "loops": loops_seen})
-                            self._emit({"type": "log", "message": "Opened facebook.com with stored cookies.", "level": "info"})
-                        elif cmd == "attack":
-                            _, pg = ensure_context()
-                            run_attack(pg, dict(data), epoch)
-                        elif cmd == "stop_refresh":
-                            is_attacking = False
-                            _, pg = ensure_context()
-                            cleanup_js(pg)
-                            if not shutdown_requested:
+                                status_icon = "✅" if logged_in else "❌"
+                                status_label = "Logged In" if logged_in else "Not Logged In"
+                                cur_url = page.url if page and not page.is_closed() else FACEBOOK_HOME_URL
+                                self.tg.send_photo(
+                                    self.chat_id,
+                                    shot_path,
+                                    caption=(
+                                        f"{status_icon} <b>Login Check — {status_label}</b>\n"
+                                        f"• <b>Account:</b> <code>{_escape_html(self.account_id)}</code>\n"
+                                        f"• <b>Reason:</b> <code>{_escape_html(reason)}</code>\n"
+                                        f"• <b>URL:</b> <code>{_escape_html(cur_url)}</code>"
+                                    ),
+                                    reply_to_message_id=self.reply_to_message_id,
+                                    message_thread_id=self.message_thread_id,
+                                )
+                            finally:
                                 try:
-                                    pg.goto(FACEBOOK_HOME_URL, wait_until="domcontentloaded", timeout=25000)
+                                    shot_path.unlink(missing_ok=True)
                                 except Exception:
                                     pass
-                            self._emit({"type": "account_status", "status": "Stopped", "dead": False,
-                                        "reports": reports_seen, "loops": loops_seen,
-                                        "target_url": current_target_url,
-                                        "target_reports": max(0, reports_seen - target_start_reports),
-                                        "target_loops": max(0, loops_seen - target_start_loops)})
-                            self._emit({"type": "log",
-                                        "message": f"Stopped & synced | Reports: {reports_seen} | Loops: {loops_seen}",
-                                        "level": "stopped"})
-                    except Exception as exc:
-                        if not shutdown_requested and (not self.stop_event.is_set() or cmd == "stop_refresh"):
-                            self._emit({"type": "log", "message": f"Error ({cmd}): {exc}", "level": "error"})
+                    self._emit({"type": "login_result", "logged_in": logged_in, "reason": reason})
+                    return
+
+                def on_js_event(_source: Any, event: dict[str, Any]) -> None:
+                    if not isinstance(event, dict) or self.stop_event.is_set():
+                        return
+                    etype = event.get("type")
+                    if etype == "progress":
+                        self._emit(event)
+                    elif etype == "loop_limit_reached":
+                        self._emit(event)
+                        self.stop_event.set()
+                    elif etype == "dead":
+                        if self.dead_evidence_sent.is_set():
+                            self.stop_event.set()
+                            return
+                        acquired = self.dead_evidence_lock.acquire(blocking=False)
+                        if not acquired:
+                            self.stop_event.set()
+                            return
+                        try:
+                            if self.dead_evidence_sent.is_set():
+                                self.stop_event.set()
+                                return
+                            self.dead_evidence_sent.set()
+                            self._dead_owner = True
+                            self._dead_reason = str(event.get("reason") or "content isn't available")
+                            self._emit({"type": "dead", "reason": self._dead_reason})
+                        finally:
+                            self.dead_evidence_lock.release()
+                            self.stop_event.set()
+
+                page.expose_binding("__chdsPyEvent", on_js_event)
+                try:
+                    page.goto(self.target_url, wait_until="domcontentloaded", timeout=35000)
+                except Exception:
+                    if self.stop_event.is_set():
+                        return
+                    page.goto(self.target_url, wait_until="commit", timeout=35000)
+                if self.stop_event.is_set():
+                    return
+
+                page.evaluate(
+                    """([mode, maxLoops]) => {
+                        window.__CHDS_CONFIG__ = {
+                            targetMode: mode,
+                            speedMode: 'turbo',
+                            initialReports: 0,
+                            initialLoops: 0,
+                            maxLoops: maxLoops,
+                            autoStart: true
+                        };
+                    }""",
+                    [self.target_mode, self.max_loops],
+                )
+                page.evaluate(FLOW_ENGINE_JS)
+
+                while not self.stop_event.is_set() and not self.dead_evidence_sent.is_set():
+                    try:
+                        page.wait_for_timeout(250)
+                    except Exception:
+                        break
+
+                if self._dead_owner and page and not page.is_closed():
+                    reason = self._dead_reason or "content isn't available"
+                    shot1 = self._take_screenshot(page, "shot_1")
+                    if shot1:
+                        try:
+                            self.tg.send_photo(
+                                self.chat_id,
+                                shot1,
+                                caption=(
+                                    f"📸 <b>Evidence Screenshot (1/2)</b>\n"
+                                    f"• <b>User:</b> <code>{_escape_html(self.user_name)}</code>\n"
+                                    f"• <b>Indicator:</b> <code>{_escape_html(reason)}</code>"
+                                ),
+                                reply_to_message_id=self.reply_to_message_id,
+                                message_thread_id=self.message_thread_id,
+                            )
+                        finally:
+                            try:
+                                shot1.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                    try:
+                        if page and not page.is_closed():
+                            page.reload(wait_until="domcontentloaded", timeout=25000)
+                            page.wait_for_timeout(1200)
+                    except Exception:
+                        pass
+                    shot2 = self._take_screenshot(page, "shot_2")
+                    if shot2:
+                        try:
+                            self.tg.send_photo(
+                                self.chat_id,
+                                shot2,
+                                caption=(
+                                    f"📸 <b>Evidence Screenshot (2/2)</b>\n"
+                                    f"• <b>User:</b> <code>{_escape_html(self.user_name)}</code>\n"
+                                    f"• <b>Target:</b> <code>{_escape_html(self.target_url)}</code>"
+                                ),
+                                reply_to_message_id=self.reply_to_message_id,
+                                message_thread_id=self.message_thread_id,
+                            )
+                        finally:
+                            try:
+                                shot2.unlink(missing_ok=True)
+                            except Exception:
+                                pass
         except Exception as exc:
-            self._emit({"type": "log", "message": f"Worker startup failed: {exc}", "level": "error"})
+            self._emit({"type": "log", "message": str(exc), "level": "error"})
         finally:
-            if context is not None:
-                try:
+            try:
+                if context is not None:
                     context.close()
-                except Exception:
-                    pass
-            if browser is not None:
-                try:
+            except Exception:
+                pass
+            try:
+                if browser is not None:
                     browser.close()
-                except Exception:
-                    pass
+            except Exception:
+                pass
+            self._release_slot()
 
 
-class PlaywrightController:
-    def __init__(self, ui_queue: queue.Queue, tg: TelegramNotifier, executable_path: str | None = None) -> None:
-        self.ui_queue = ui_queue
+@dataclass
+class UserJob:
+    job_id: str
+    uid: int
+    user_name: str
+    chat_id: int
+    message_id: int
+    target_mode: str
+    target_url: str
+    max_loops: int
+    reply_to_message_id: int | None = None
+    message_thread_id: int | None = None
+    started_at: float = field(default_factory=time.monotonic)
+    status: str = "running"
+    loops_done: int = 0
+    reports_done: int = 0
+    deleted_found: int = 0
+    last_flow: str = "Initializing..."
+    workers: list[AccountWorker] = field(default_factory=list)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    dead_evidence_lock: threading.Lock = field(default_factory=threading.Lock)
+    dead_evidence_sent: threading.Event = field(default_factory=threading.Event)
+    last_rendered_text: str = ""
+
+
+class MultiUserBotService:
+    def __init__(
+        self,
+        tg: TelegramBotClient,
+        store: AccountStore,
+        state: BotStateStore,
+        exe_path: str | None,
+    ) -> None:
         self.tg = tg
-        self.executable_path = executable_path
-        self._lock = threading.Lock()
-        self._workers: dict[str, AccountWorker] = {}
+        self.store = store
+        self.state = state
+        self.exe_path = exe_path
+        self.shutdown_event = threading.Event()
+        self.browser_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_BROWSERS)
+        self.jobs_lock = threading.Lock()
+        self.active_jobs_by_uid: dict[int, UserJob] = {}
+        self._job_counter = 0
+        self._user_locks_guard = threading.Lock()
+        self._user_locks: dict[int, threading.Lock] = {}
+        self._msg_executor = ThreadPoolExecutor(max_workers=MAX_MSG_WORKERS, thread_name_prefix="tg-msg")
 
-    def worker(self, acc: CookieAccount) -> AccountWorker:
-        with self._lock:
-            w = self._workers.get(acc.account_id)
-            if w is None or not w.thread.is_alive():
-                w = AccountWorker(
+    def _user_lock(self, uid: int) -> threading.Lock:
+        with self._user_locks_guard:
+            lock = self._user_locks.get(uid)
+            if lock is None:
+                lock = threading.Lock()
+                self._user_locks[uid] = lock
+            return lock
+
+    def is_admin(self, uid: int | None) -> bool:
+        return uid is not None and int(uid) == self.tg.admin_uid
+
+    def _notify_admin_approval_request(
+        self,
+        uid: int,
+        display_name: str,
+        username: str,
+        chat_type: str = "private",
+        chat_title: str = "",
+        chat_id: int = 0,
+    ) -> None:
+        if not self.state.claim_approval_notify(uid):
+            return
+        uname_str = f"@{_escape_html(username)}" if username else "None"
+        source_line = (
+            f"• <b>Source:</b> <code>{_escape_html(chat_title or 'Group')}</code> (<code>{chat_id}</code>)\n"
+            if chat_type != "private"
+            else "• <b>Source:</b> <code>Direct Message</code>\n"
+        )
+        text = (
+            "🔔 <b>New User Access Request</b>\n"
+            f"• <b>Name:</b> <code>{_escape_html(display_name)}</code>\n"
+            f"• <b>Username:</b> <code>{uname_str}</code>\n"
+            f"• <b>UID:</b> <code>{uid}</code>\n"
+            f"{source_line}"
+            f"• <b>Status:</b> <code>Pending Approval</code>\n\n"
+            f"Approve: <code>/approve {uid}</code>\n"
+            f"Reject: <code>/reject {uid}</code>"
+        )
+        self.tg.send_message(self.tg.admin_uid, text)
+
+    def _help_text(self, is_admin: bool) -> str:
+        cd_mins = max(1, REPORT_COOLDOWN_SECONDS // 60)
+        tier = "Administrator (Unlimited Loops, No Cooldown)" if is_admin else f"Approved User (Max {MAX_USER_LOOPS} Loops, {cd_mins}m Cooldown)"
+        admin_block = (
+            "\n<b>Admin Commands:</b>\n"
+            "• <code>/approve &lt;tg_id&gt;</code> — Approve user access\n"
+            "• <code>/reject &lt;tg_id&gt;</code> — Reject user access\n"
+            "• <code>/addcookie &lt;cookie&gt;</code> — Add FB account cookie\n"
+            "• <code>/delcookie &lt;acc_id&gt;</code> — Remove FB account\n"
+            "• <code>/cookies</code> — View stored accounts\n"
+            "• <code>/login</code> — Verify account sessions (screenshot)"
+            if is_admin
+            else ""
+        )
+        return (
+            f"🛡️ <b>{APP_TITLE}</b>\n"
+            f"• <b>Access Tier:</b> <code>{_escape_html(tier)}</code>\n"
+            f"• <b>Chats:</b> <code>DM &amp; Groups (Per-User Approved)</code>\n\n"
+            f"<b>Commands:</b>\n"
+            f"• <code>/report &lt;profile|page&gt; &lt;url&gt;</code> — Start report process\n"
+            f"• <code>/cancel</code> — Cancel your active report process\n"
+            f"• <code>/status</code> — Check active process status\n"
+            f"• <code>/ranking</code> — Deleted account leaderboard"
+            f"{admin_block}"
+        )
+
+    def _job_text(self, job: UserJob) -> str:
+        elapsed = int(max(0, time.monotonic() - job.started_at))
+        mins, secs = divmod(elapsed, 60)
+        elapsed_str = f"{mins}m {secs}s" if mins else f"{secs}s"
+        loop_cap_str = "Unlimited" if job.max_loops == 0 else str(job.max_loops)
+        alive = sum(1 for w in job.workers if w.thread.is_alive())
+
+        title_map = {
+            "running": "⚙️ <b>Report Process Running</b>",
+            "cancelled": "🛑 <b>Report Process Cancelled</b>",
+            "completed": "✅ <b>Report Process Completed (Loop Limit Reached)</b>",
+            "deleted": "💀 <b>Target Deleted — Process Closed</b>",
+        }
+        header = title_map.get(job.status, "ℹ️ <b>Report Process Update</b>")
+        lines = [
+            header,
+            f"• <b>Job ID:</b> <code>{_escape_html(job.job_id)}</code>",
+            f"• <b>User:</b> <code>{_escape_html(job.user_name)}</code>",
+            f"• <b>Target:</b> <code>{_escape_html(job.target_url)}</code> ({job.target_mode.upper()})",
+            f"• <b>Loops:</b> <code>{job.loops_done} / {loop_cap_str}</code>",
+            f"• <b>Reports Sent:</b> <code>{job.reports_done}</code>",
+            f"• <b>Active Workers:</b> <code>{alive}/{len(job.workers)}</code>",
+            f"• <b>Elapsed:</b> <code>{elapsed_str}</code>",
+            f"• <b>Activity:</b> <code>{_escape_html(job.last_flow)}</code>",
+        ]
+        if job.status == "running":
+            lines.append("\n<i>If you need to cancel this process, type /cancel.</i>")
+        return "\n".join(lines)
+
+    def _push_job_edit(self, job: UserJob, force: bool = False) -> None:
+        if not job.message_id:
+            return
+        txt = self._job_text(job)
+        if not force and txt == job.last_rendered_text:
+            return
+        if self.tg.edit_message(job.chat_id, job.message_id, txt):
+            job.last_rendered_text = txt
+
+    def _ranking_text(self) -> str:
+        rows = self.state.leaderboard()
+        if not rows:
+            return "🏆 <b>Deleted Accounts Ranking</b>\nNo recorded deletions yet."
+        medals = ["🥇", "🥈", "🥉"]
+        lines = ["🏆 <b>Deleted Accounts Leaderboard</b>"]
+        for idx, row in enumerate(rows[:15], start=1):
+            badge = medals[idx - 1] if idx <= 3 else f"<b>{idx}.</b>"
+            name = _escape_html(row.get("name") or f"User {row.get('uid')}")
+            deleted = int(row.get("deleted_accounts", 0) or 0)
+            reports = int(row.get("reports_sent", 0) or 0)
+            lines.append(f"{badge} <b>{name}</b> — <code>{deleted}</code> deleted (<code>{reports}</code> reports)")
+        return "\n".join(lines)
+
+    def start_report(
+        self,
+        uid: int,
+        user_name: str,
+        chat_id: int,
+        target_mode: str,
+        raw_url: str,
+        reply_to_message_id: int | None = None,
+        message_thread_id: int | None = None,
+    ) -> None:
+        with self._user_lock(uid):
+            is_admin = self.is_admin(uid)
+            accounts = self.store.snapshot()
+            if not accounts:
+                self.tg.send_message(
+                    chat_id,
+                    "⚠️ <b>No FB accounts configured.</b> Ask the administrator to run <code>/addcookie</code>.",
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                )
+                return
+            if target_mode not in ("profile", "page"):
+                self.tg.send_message(
+                    chat_id,
+                    "❌ <b>Invalid Format.</b> Use: <code>/report &lt;profile|page&gt; &lt;url&gt;</code>",
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                )
+                return
+            try:
+                target_url = normalize_target_url(raw_url)
+            except Exception as exc:
+                self.tg.send_message(
+                    chat_id,
+                    f"❌ <b>Invalid URL:</b> <code>{_escape_html(exc)}</code>",
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                )
+                return
+
+            with self.jobs_lock:
+                existing = self.active_jobs_by_uid.get(uid)
+                if existing and existing.status == "running":
+                    self.tg.send_message(
+                        chat_id,
+                        f"⚠️ <b>You already have an active process</b> (<code>{existing.job_id}</code>).\n"
+                        f"<i>If you need to cancel this process, type /cancel.</i>",
+                        reply_to_message_id=reply_to_message_id,
+                        message_thread_id=message_thread_id,
+                    )
+                    return
+
+            rem_cd = self.state.get_cooldown_remaining(uid, is_admin=is_admin)
+            if rem_cd > 0:
+                mins, secs = divmod(rem_cd, 60)
+                self.tg.send_message(
+                    chat_id,
+                    f"⏳ <b>Rate Limit Active</b>\nPlease wait <code>{mins}m {secs}s</code> before starting another <code>/report</code>.",
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                )
+                return
+
+            max_loops = 0 if is_admin else MAX_USER_LOOPS
+            with self.jobs_lock:
+                self._job_counter += 1
+                job_id = f"job_{uid}_{self._job_counter}"
+
+            msg_id = (
+                self.tg.send_message(
+                    chat_id,
+                    f"⏳ <b>Initializing job</b> <code>{job_id}</code>...\n<i>If you need to cancel this process, type /cancel.</i>",
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                )
+                or 0
+            )
+
+            job = UserJob(
+                job_id=job_id,
+                uid=uid,
+                user_name=user_name,
+                chat_id=chat_id,
+                message_id=msg_id,
+                target_mode=target_mode,
+                target_url=target_url,
+                max_loops=max_loops,
+                reply_to_message_id=reply_to_message_id,
+                message_thread_id=message_thread_id,
+            )
+            with self.jobs_lock:
+                self.active_jobs_by_uid[uid] = job
+
+            threading.Thread(target=self._run_job_thread, args=(job, accounts), name=f"job-{job_id}", daemon=True).start()
+
+    def _run_job_thread(self, job: UserJob, accounts: list[CookieAccount]) -> None:
+        ui_q: queue.Queue[dict[str, Any]] = queue.Queue()
+        workers: list[AccountWorker] = []
+        for acc in accounts:
+            w = AccountWorker(
+                account_id=acc.account_id,
+                label=acc.label,
+                cookies=list(acc.cookies),
+                ui_queue=ui_q,
+                tg=self.tg,
+                chat_id=job.chat_id,
+                user_name=job.user_name,
+                target_mode=job.target_mode,
+                target_url=job.target_url,
+                max_loops=job.max_loops,
+                browser_semaphore=self.browser_semaphore,
+                executable_path=self.exe_path,
+                reply_to_message_id=job.reply_to_message_id,
+                message_thread_id=job.message_thread_id,
+                dead_evidence_lock=job.dead_evidence_lock,
+                dead_evidence_sent=job.dead_evidence_sent,
+                mode="attack",
+            )
+            workers.append(w)
+        job.workers = workers
+
+        last_edit = 0.0
+        job_dead_recorded = False
+        try:
+            while not self.shutdown_event.is_set():
+                drained = False
+                while True:
+                    try:
+                        ev = ui_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    drained = True
+                    etype = ev.get("type")
+                    if etype == "progress":
+                        flow = str(ev.get("flow") or "")
+                        if flow == "LOOP_DONE":
+                            job.loops_done += 1
+                            self.state.record_loop(job.uid)
+                            job.last_flow = f"Loop #{job.loops_done} completed"
+                        elif flow and flow != "ENGINE_START":
+                            job.reports_done += 1
+                            self.state.record_report(job.uid)
+                            job.last_flow = f"Sent: {flow}"
+                    elif etype == "loop_limit_reached":
+                        job.status = "completed"
+                        job.last_flow = f"Reached {job.max_loops}-loop limit"
+                        job.cancel_event.set()
+                    elif etype == "dead":
+                        if not job_dead_recorded:
+                            job_dead_recorded = True
+                            job.deleted_found += 1
+                            job.status = "deleted"
+                            job.last_flow = f"Deleted ({ev.get('reason', 'unavailable')})"
+                            self.state.record_deleted_account(job.uid)
+                        job.dead_evidence_sent.set()
+                        job.cancel_event.set()
+                        for w in workers:
+                            w.cancel()
+                    elif etype == "log" and ev.get("level") == "error":
+                        job.last_flow = f"Error: {str(ev.get('message') or '')[:80]}"
+
+                if drained and job.message_id and (time.monotonic() - last_edit) >= 3.0:
+                    last_edit = time.monotonic()
+                    self._push_job_edit(job)
+
+                if job.cancel_event.is_set():
+                    break
+                if all(not w.thread.is_alive() for w in workers):
+                    if job.status == "running":
+                        job.status = "completed"
+                        job.last_flow = "Completed"
+                    break
+                time.sleep(0.35)
+
+            if job.cancel_event.is_set() and job.status == "running":
+                job.status = "cancelled"
+                job.last_flow = "Cancelled by user"
+
+            for w in workers:
+                w.cancel()
+            for w in workers:
+                w.thread.join(timeout=35.0)
+        finally:
+            self.state.mark_report_ended(job.uid)
+            self._push_job_edit(job, force=True)
+            with self.jobs_lock:
+                if self.active_jobs_by_uid.get(job.uid) is job:
+                    del self.active_jobs_by_uid[job.uid]
+
+    def cancel_user_job(self, uid: int) -> tuple[bool, str]:
+        with self.jobs_lock:
+            job = self.active_jobs_by_uid.get(uid)
+            if not job or job.status != "running":
+                return False, "You have no active report process to cancel."
+            job_id = job.job_id
+            workers = list(job.workers)
+            job.cancel_event.set()
+
+        with self._user_lock(uid):
+            with self.jobs_lock:
+                cur = self.active_jobs_by_uid.get(uid)
+                if cur is job and cur.status == "running":
+                    cur.status = "cancelled"
+                    cur.last_flow = "Cancelled by user"
+
+        for w in workers:
+            w.cancel()
+        return True, f"Cancelled job <code>{_escape_html(job_id)}</code>."
+
+    def run_admin_login_check(self, chat_id: int, message_thread_id: int | None = None) -> None:
+        accounts = self.store.snapshot()
+        if not accounts:
+            self.tg.send_message(chat_id, "⚠️ No stored accounts.", message_thread_id=message_thread_id)
+            return
+        self.tg.send_message(
+            chat_id,
+            f"🔍 Capturing login screenshots for <b>{len(accounts)}</b> account(s)...",
+            message_thread_id=message_thread_id,
+        )
+
+        def _worker() -> None:
+            ui_q: queue.Queue[dict[str, Any]] = queue.Queue()
+            workers = [
+                AccountWorker(
                     account_id=acc.account_id,
                     label=acc.label,
                     cookies=list(acc.cookies),
-                    ui_queue=self.ui_queue,
+                    ui_queue=ui_q,
                     tg=self.tg,
-                    executable_path=self.executable_path,
-                    initial_reports=acc.reports,
-                    initial_loops=acc.loops,
+                    chat_id=chat_id,
+                    user_name="Admin",
+                    target_mode="page",
+                    target_url=FACEBOOK_HOME_URL,
+                    max_loops=1,
+                    browser_semaphore=self.browser_semaphore,
+                    executable_path=self.exe_path,
+                    message_thread_id=message_thread_id,
+                    mode="login",
                 )
-                self._workers[acc.account_id] = w
-            w.label = acc.label
-            w.cookies = list(acc.cookies)
-            return w
+                for acc in accounts
+            ]
+            for w in workers:
+                w.thread.join(timeout=60.0)
+            results: dict[str, tuple[bool, str]] = {}
+            while True:
+                try:
+                    ev = ui_q.get_nowait()
+                    if ev.get("type") == "login_result":
+                        results[str(ev.get("account_id"))] = (
+                            bool(ev.get("logged_in")),
+                            str(ev.get("reason") or ("Logged In" if ev.get("logged_in") else "Not Logged In")),
+                        )
+                except queue.Empty:
+                    break
+            for acc in accounts:
+                ok, reason = results.get(acc.account_id, (False, "Timeout / No Response"))
+                new_status = "Logged In" if ok else f"Expired/Invalid ({reason})"
+                self.store.update_status(acc.account_id, new_status)
 
-    def submit_login(self, accounts: list[CookieAccount]) -> None:
-        for acc in accounts:
-            self.worker(acc).send("login", interrupt_running=True)
+        threading.Thread(target=_worker, name="admin-login", daemon=True).start()
 
-    def submit_attack(self, payload: dict[str, Any]) -> None:
-        target_url = str(payload["target_url"])
-        for acc in payload["accounts"]:
-            t = acc.target_stats.get(target_url, {})
-            self.worker(acc).send(
-                "attack",
-                {
-                    "target_url": target_url,
-                    "target_mode": payload["target_mode"],
-                    "speed_mode": payload.get("speed_mode", "turbo"),
-                    "reports": acc.reports,
-                    "loops": acc.loops,
-                    "target_base_reports": int(t.get("reports", 0) or 0),
-                    "target_base_loops": int(t.get("loops", 0) or 0),
-                },
-                interrupt_running=True,
+    def _apply_user_auth_command(
+        self,
+        admin_chat_id: int,
+        raw_arg: str,
+        status: str,
+        message_thread_id: int | None = None,
+    ) -> None:
+        arg = raw_arg.strip().lstrip("@")
+        if not arg.isdigit():
+            cmd_name = "/approve" if status == "approved" else "/reject"
+            self.tg.send_message(
+                admin_chat_id,
+                f"❌ Usage: <code>{cmd_name} &lt;tg_id&gt;</code>",
+                message_thread_id=message_thread_id,
+            )
+            return
+        target_uid = int(arg)
+        entry = self.state.set_user_status(target_uid, status)
+        target_name = str(entry.get("name") or f"User {target_uid}")
+
+        if status == "approved":
+            self.tg.send_message(
+                admin_chat_id,
+                f"✅ <b>Approved</b> <code>{_escape_html(target_name)}</code> (<code>{target_uid}</code>).",
+                message_thread_id=message_thread_id,
+            )
+            self.tg.send_message(
+                target_uid,
+                f"✅ <b>Access Approved!</b>\nYou can now use <code>{APP_TITLE}</code> in DM and approved groups.\nType /start to view commands.",
+            )
+        else:
+            self.tg.send_message(
+                admin_chat_id,
+                f"❌ <b>Rejected</b> <code>{_escape_html(target_name)}</code> (<code>{target_uid}</code>).",
+                message_thread_id=message_thread_id,
+            )
+            self.tg.send_message(
+                target_uid,
+                "❌ <b>Access Rejected.</b>\nYour request to use this bot was declined by the administrator.",
             )
 
-    def submit_stop(self, accounts: list[CookieAccount]) -> None:
-        for acc in accounts:
-            with self._lock:
-                w = self._workers.get(acc.account_id)
-            if w and w.thread.is_alive():
-                w.send("stop_refresh", interrupt_running=True)
+    def _parse_command(self, text: str) -> tuple[str, list[str]]:
+        if not text:
+            return "", []
+        parts = text.split(None, 2)
+        raw_cmd = parts[0].lower()
+        if "@" in raw_cmd:
+            cmd_part, target_bot = raw_cmd.split("@", 1)
+            if self.tg.bot_username and target_bot.strip() != self.tg.bot_username:
+                return "", parts
+            cmd = cmd_part
+        else:
+            cmd = raw_cmd
+        return cmd, parts
 
-    def running_ids(self) -> list[str]:
-        with self._lock:
-            return [k for k, w in self._workers.items() if w.thread.is_alive()]
+    def handle_message(self, msg: dict[str, Any]) -> None:
+        user = msg.get("from") or {}
+        if user.get("is_bot"):
+            return
+        uid_raw = user.get("id")
+        if uid_raw is None:
+            return
+        uid = int(uid_raw)
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
+        if chat_id is None:
+            return
+        chat_key = int(chat_id)
+        chat_type = str(chat.get("type") or "private").lower()
+        chat_title = str(chat.get("title") or "").strip()
+        is_group = chat_type in ("group", "supergroup")
+        msg_id = int(msg.get("message_id") or 0) or None
+        thread_id = int(msg.get("message_thread_id") or 0) or None
 
-    def shutdown(self) -> None:
-        with self._lock:
-            workers = list(self._workers.values())
-            self._workers.clear()
-        for w in workers:
-            if w.thread.is_alive():
-                w.send("shutdown", interrupt_running=True)
-        for w in workers:
-            w.thread.join(timeout=5.0)
+        first = str(user.get("first_name") or "").strip()
+        last = str(user.get("last_name") or "").strip()
+        username = str(user.get("username") or "").strip()
+        display_name = f"{first} {last}".strip() or (f"@{username}" if username else f"User {uid}")
+        text = str(msg.get("text") or "").strip()
+        cmd, parts = self._parse_command(text)
 
+        if is_group and not cmd:
+            return
 
-# ══════════════════════════ event drain ══════════════════════════
+        entry, created = self.state.ensure_user(uid, display_name, username=username, default_status="pending")
+        status = str(entry.get("status") or "pending")
+        is_admin = self.is_admin(uid)
 
-def _sync_target_stats(acc: CookieAccount, ev: dict[str, Any]) -> None:
-    target_url = str(ev.get("target_url") or "").strip()
-    if not target_url:
-        return
-    entry = acc.target_stats.setdefault(target_url, {"reports": 0, "loops": 0})
-    if "target_reports" in ev:
-        entry["reports"] = max(entry["reports"], int(ev["target_reports"] or 0))
-    if "target_loops" in ev:
-        entry["loops"] = max(entry["loops"], int(ev["target_loops"] or 0))
+        if not is_admin and status != "approved":
+            if status == "rejected":
+                if not is_group or cmd in ("/start", "/report", "/cancel", "/status"):
+                    self.tg.send_message(
+                        chat_key,
+                        "⛔ <b>Access Rejected.</b> You are not allowed to use this bot.",
+                        reply_to_message_id=msg_id,
+                        message_thread_id=thread_id,
+                    )
+                return
+            if created or cmd in ("/start", "/report"):
+                self._notify_admin_approval_request(uid, display_name, username, chat_type, chat_title, chat_key)
+            if not is_group or cmd in ("/start", "/report", "/cancel", "/status"):
+                self.tg.send_message(
+                    chat_key,
+                    f"⏳ <b>Pending Admin Approval</b>\n<code>{_escape_html(display_name)}</code> (<code>{uid}</code>) is not approved yet.",
+                    reply_to_message_id=msg_id,
+                    message_thread_id=thread_id,
+                )
+            return
 
+        if not text or not cmd:
+            return
 
-def _drain_events(ui_queue: queue.Queue, store: AccountStore) -> None:
-    dirty = False
-    while True:
-        try:
-            ev = ui_queue.get_nowait()
-        except queue.Empty:
-            break
-        etype = ev.get("type")
-        acc = store.find(ev.get("account_id"))
-        label = acc.label if acc else None
+        if cmd == "/start":
+            self.tg.send_message(
+                chat_key,
+                self._help_text(is_admin),
+                reply_to_message_id=msg_id,
+                message_thread_id=thread_id,
+            )
+            return
 
-        if etype == "log":
-            lvl = str(ev.get("level", "info"))
-            _log_line(str(ev.get("message", "")), "deleted" if lvl == "dead" else lvl, label)
-        elif etype == "account_status" and acc:
-            if "reports" in ev:
-                acc.reports = max(acc.reports, int(ev["reports"] or 0))
-            if "loops" in ev:
-                acc.loops = max(acc.loops, int(ev["loops"] or 0))
-            if "status" in ev:
-                acc.status = str(ev["status"])
-            if "dead" in ev:
-                acc.is_dead = bool(ev["dead"])
-            _sync_target_stats(acc, ev)
-            dirty = True
-        elif etype == "progress" and acc:
-            acc.reports = max(acc.reports, int(ev.get("reports", acc.reports) or 0))
-            acc.loops = max(acc.loops, int(ev.get("loops", acc.loops) or 0))
-            _sync_target_stats(acc, ev)
-            if not acc.is_dead:
-                acc.status = f"Running ({acc.reports} rep | {acc.loops} lp)"
-            flow = str(ev.get("flow", ""))
-            if flow and flow not in ("ENGINE_START", "LOOP_DONE"):
-                _log_line(f"Report sent: {flow} (Total: {acc.reports} | Loops: {acc.loops})", "ok", label)
-            elif flow == "LOOP_DONE":
-                _log_line(f"Loop #{acc.loops} completed (Total Reports: {acc.reports})", "ok", label)
-            dirty = True
-        elif etype == "dead" and acc:
-            acc.is_dead = True
-            acc.status = "Stopped"
-            acc.reports = max(acc.reports, int(ev.get("reports", acc.reports) or 0))
-            acc.loops = max(acc.loops, int(ev.get("loops", acc.loops) or 0))
-            _sync_target_stats(acc, ev)
-            _log_line(f"Target unavailable; capturing evidence ({ev.get('reason', 'unavailable')}).", "deleted", label)
-            dirty = True
-        elif etype == "evidence" and acc:
-            name = str(ev.get("path") or "")
-            if name:
-                acc.evidence = (acc.evidence + [name])[-20:]
-            dirty = True
-        elif etype == "stopped" and acc and not acc.is_dead:
-            acc.reports = max(acc.reports, int(ev.get("reports", acc.reports) or 0))
-            acc.loops = max(acc.loops, int(ev.get("loops", acc.loops) or 0))
-            _sync_target_stats(acc, ev)
-            acc.status = "Stopped"
-            dirty = True
+        if cmd == "/ranking":
+            self.tg.send_message(
+                chat_key,
+                self._ranking_text(),
+                reply_to_message_id=msg_id,
+                message_thread_id=thread_id,
+            )
+            return
 
-    if dirty:
-        store.save()
+        if cmd == "/cancel":
+            ok, info = self.cancel_user_job(uid)
+            self.tg.send_message(
+                chat_key,
+                f"{'🛑' if ok else 'ℹ️'} {info}",
+                reply_to_message_id=msg_id,
+                message_thread_id=thread_id,
+            )
+            return
 
+        if cmd == "/status":
+            with self.jobs_lock:
+                job = self.active_jobs_by_uid.get(uid)
+            if job:
+                self.tg.send_message(
+                    chat_key,
+                    self._job_text(job),
+                    reply_to_message_id=msg_id,
+                    message_thread_id=thread_id,
+                )
+            else:
+                self.tg.send_message(
+                    chat_key,
+                    "ℹ️ You have no active report process.",
+                    reply_to_message_id=msg_id,
+                    message_thread_id=thread_id,
+                )
+            return
 
-# ══════════════════════════ app ══════════════════════════
+        if cmd == "/report":
+            if len(parts) < 3:
+                self.tg.send_message(
+                    chat_key,
+                    "❌ Usage: <code>/report &lt;profile|page&gt; &lt;url&gt;</code>",
+                    reply_to_message_id=msg_id,
+                    message_thread_id=thread_id,
+                )
+                return
+            self.start_report(
+                uid=uid,
+                user_name=display_name,
+                chat_id=chat_key,
+                target_mode=parts[1].strip().lower(),
+                raw_url=parts[2].strip(),
+                reply_to_message_id=msg_id,
+                message_thread_id=thread_id,
+            )
+            return
 
-def create_app() -> Flask:
-    app = Flask(__name__)
-    store = AccountStore(COOKIES_FILE)
-    tg = TelegramNotifier(TG_BOT_TOKEN, TG_ADMIN_UID)
-    ui_queue: queue.Queue = queue.Queue()
-    controller = PlaywrightController(ui_queue, tg, find_browser_executable())
+        if cmd in ("/approve", "/reject", "/login", "/addcookie", "/delcookie", "/cookies"):
+            if not is_admin:
+                self.tg.send_message(
+                    chat_key,
+                    "⛔ <b>Admin Only.</b> This command is restricted to the administrator.",
+                    reply_to_message_id=msg_id,
+                    message_thread_id=thread_id,
+                )
+                return
 
-    def drain_loop() -> None:
-        while True:
-            _drain_events(ui_queue, store)
-            time.sleep(0.2)
+            if cmd == "/approve":
+                arg = parts[1] if len(parts) > 1 else ""
+                self._apply_user_auth_command(chat_key, arg, "approved", message_thread_id=thread_id)
+                return
 
-    threading.Thread(target=drain_loop, name="event-drain", daemon=True).start()
-    atexit.register(controller.shutdown)
+            if cmd == "/reject":
+                arg = parts[1] if len(parts) > 1 else ""
+                self._apply_user_auth_command(chat_key, arg, "rejected", message_thread_id=thread_id)
+                return
 
-    def require_token(fn):
-        @wraps(fn)
-        def wrapper(*a, **kw):
-            if API_TOKEN:
-                supplied = request.headers.get("X-API-Token") or request.args.get("token", "")
-                if supplied != API_TOKEN:
-                    return jsonify({"ok": False, "error": "unauthorized"}), 401
-            return fn(*a, **kw)
-        return wrapper
+            if cmd == "/cookies":
+                accs = self.store.snapshot()
+                if not accs:
+                    self.tg.send_message(chat_key, "🍪 No stored accounts.", message_thread_id=thread_id)
+                    return
+                lines = ["🍪 <b>Stored Accounts</b>"]
+                for a in accs:
+                    lines.append(f"• <code>{a.account_id}</code> — <b>{_escape_html(a.label)}</b> (<code>{_escape_html(a.status)}</code>)")
+                self.tg.send_message(chat_key, "\n".join(lines), message_thread_id=thread_id)
+                return
 
-    def acc_json(acc: CookieAccount) -> dict[str, Any]:
-        return {
-            "account_id": acc.account_id,
-            "label": acc.label,
-            "status": acc.status,
-            "is_dead": acc.is_dead,
-            "reports": acc.reports,
-            "loops": acc.loops,
-            "cookies": len(acc.cookies),
-            "c_user": next((c["value"] for c in acc.cookies if c["name"] == "c_user"), None),
-            "target_stats": acc.target_stats,
-            "evidence": acc.evidence,
-        }
+            if cmd == "/addcookie":
+                raw_cookie = text[len(parts[0]):].strip()
+                if not raw_cookie:
+                    self.tg.send_message(
+                        chat_key,
+                        "❌ Usage: <code>/addcookie &lt;json or c_user=...; xs=...;&gt;</code>",
+                        message_thread_id=thread_id,
+                    )
+                    return
+                try:
+                    acc = self.store.add_cookie(raw_cookie)
+                    self.tg.send_message(
+                        chat_key,
+                        f"✅ <b>Cookie Saved</b>\n• <b>ID:</b> <code>{acc.account_id}</code>\n• <b>Label:</b> <code>{_escape_html(acc.label)}</code>",
+                        message_thread_id=thread_id,
+                    )
+                except Exception as exc:
+                    self.tg.send_message(
+                        chat_key,
+                        f"❌ <b>Error:</b> <code>{_escape_html(exc)}</code>",
+                        message_thread_id=thread_id,
+                    )
+                return
 
-    @app.get("/")
-    def index():
-        return jsonify({
-            "app": APP_TITLE,
-            "developer": APP_DEVELOPER,
-            "cookies_file": str(COOKIES_FILE),
-            "accounts": len(store.accounts),
-            "flows": [
-                "Scam - Fraud or scam", "Scam - Sharing false information", "Scam - Spam",
-                "Violent - Credible threat to safety", "Violent - Seems like terrorism",
-                "Fake - Not a real person", "Fake - Me", "Fake - Celebrity or public figure",
-                "Under 18 - Physical abuse", "Under 18 - Bullying or harassment",
-                "Something else", "Restricted - Highly addictive drugs", "Restricted - Weapons",
-                "Restricted - Alcohol", "Restricted - Tobacco", "Restricted - Gambling",
-                "Restricted - Animals", "Under 18 - Threatening nude images",
-                "Under 18 - Sexual exploitation", "Adult - Prostitution",
-            ],
-            "endpoints": {
-                "GET /health": "liveness",
-                "GET /accounts": "list accounts",
-                "POST /accounts": "{label?, cookies|raw}",
-                "DELETE /accounts/<id>": "remove",
-                "GET /status": "live stats",
-                "POST /login": "{accounts?}",
-                "POST /attack": "{url, mode?, speed?, accounts?, duration?}",
-                "POST /stop": "{accounts?}",
-                "GET /logs?since=<seq>": "log tail",
-                "GET /screenshots/<file>": "evidence images",
-            },
-        })
+            if cmd == "/delcookie":
+                acc_id = parts[1].strip() if len(parts) > 1 else ""
+                if not acc_id:
+                    self.tg.send_message(chat_key, "❌ Usage: <code>/delcookie &lt;acc_id&gt;</code>", message_thread_id=thread_id)
+                    return
+                removed = self.store.remove(acc_id)
+                self.tg.send_message(
+                    chat_key,
+                    f"🗑️ <b>{'Removed' if removed else 'Not found'}:</b> <code>{_escape_html(acc_id)}</code>",
+                    message_thread_id=thread_id,
+                )
+                return
 
-    @app.get("/health")
-    def health():
-        return jsonify({"ok": True, "accounts": len(store.accounts), "running": controller.running_ids()})
+            if cmd == "/login":
+                self.run_admin_login_check(chat_key, message_thread_id=thread_id)
+                return
 
-    @app.get("/accounts")
-    @require_token
-    def list_accounts():
-        return jsonify({"ok": True, "accounts": [acc_json(a) for a in store.accounts]})
+        if not is_group:
+            self.tg.send_message(chat_key, self._help_text(is_admin), reply_to_message_id=msg_id)
 
-    @app.post("/accounts")
-    @require_token
-    def add_account():
-        data = request.get_json(silent=True) or {}
-        raw = data.get("cookies") or data.get("raw") or request.get_data(as_text=True)
-        try:
-            acc = store.add(raw, str(data.get("label") or ""))
-        except Exception as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 400
-        return jsonify({"ok": True, "account": acc_json(acc)}), 201
-
-    @app.delete("/accounts/<account_id>")
-    @require_token
-    def delete_account(account_id: str):
-        removed = store.remove([account_id])
-        if not removed:
-            return jsonify({"ok": False, "error": "not found"}), 404
-        return jsonify({"ok": True, "removed": removed})
-
-    @app.get("/status")
-    @require_token
-    def status():
-        return jsonify({
-            "ok": True,
-            "running": controller.running_ids(),
-            "accounts": [acc_json(a) for a in store.accounts],
-        })
-
-    @app.post("/login")
-    @require_token
-    def login():
-        data = request.get_json(silent=True) or {}
-        accounts = store.select(data.get("accounts"))
-        if not accounts:
-            return jsonify({"ok": False, "error": "no matching accounts"}), 404
-        controller.submit_login(accounts)
-        _log_line(f"Login check queued for {len(accounts)} account(s).", "info")
-        return jsonify({"ok": True, "accounts": [a.account_id for a in accounts]})
-
-    @app.post("/attack")
-    @require_token
-    def attack():
-        data = request.get_json(silent=True) or {}
-        try:
-            target_url = normalize_target_url(str(data.get("url") or ""))
-        except Exception as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 400
-        mode = "page" if str(data.get("mode", "profile")).lower() == "page" else "profile"
-        speed = "balanced" if str(data.get("speed", "turbo")).lower() == "balanced" else "turbo"
-        accounts = store.select(data.get("accounts"))
-        if not accounts:
-            return jsonify({"ok": False, "error": "no matching accounts"}), 404
-
-        for acc in accounts:
-            acc.is_dead = False
-            acc.status = f"Attacking ({mode.upper()} | {speed.upper()})"
-            acc.target_stats.setdefault(target_url, {"reports": 0, "loops": 0})
-        store.save()
-
-        controller.submit_attack({
-            "target_url": target_url,
-            "target_mode": mode,
-            "speed_mode": speed,
-            "accounts": accounts,
-        })
-        _log_line(f"Attack queued: {target_url} | {mode.upper()} | {speed.upper()} | {len(accounts)} account(s)", "info")
+    def poll_forever(self) -> None:
+        if not self.tg.enabled():
+            _log_line("Missing TG_BOT_TOKEN or TG_ADMIN_UID.", "error")
+            return
+        self.tg.delete_webhook()
+        self.tg.fetch_me()
+        self.tg.set_commands()
+        offset: int | None = None
+        backoff = 1.0
+        _log_line(f"{APP_TITLE} online | Admin: {self.tg.admin_uid} | Max browsers: {MAX_CONCURRENT_BROWSERS}", "ok")
+        self.tg.send_message(self.tg.admin_uid, self._help_text(True))
 
         try:
-            duration = float(data.get("duration") or 0)
-        except (TypeError, ValueError):
-            duration = 0.0
-        if duration > 0:
-            timer = threading.Timer(duration, controller.submit_stop, args=(accounts,))
-            timer.daemon = True
-            timer.start()
-
-        return jsonify({
-            "ok": True,
-            "target_url": target_url,
-            "mode": mode,
-            "speed": speed,
-            "accounts": [a.account_id for a in accounts],
-            "duration": duration,
-        })
-
-    @app.post("/stop")
-    @require_token
-    def stop():
-        data = request.get_json(silent=True) or {}
-        accounts = store.select(data.get("accounts"))
-        if not accounts:
-            return jsonify({"ok": False, "error": "no matching accounts"}), 404
-        controller.submit_stop(accounts)
-        _log_line(f"Stop queued for {len(accounts)} account(s).", "warn")
-        return jsonify({"ok": True, "accounts": [a.account_id for a in accounts]})
-
-    @app.get("/logs")
-    @require_token
-    def logs():
-        try:
-            since = int(request.args.get("since", 0))
-        except ValueError:
-            since = 0
-        with _log_lock:
-            items = [e for e in LOG_BUFFER if e["seq"] > since]
-        return jsonify({"ok": True, "logs": items, "last_seq": items[-1]["seq"] if items else since})
-
-    @app.get("/screenshots/<path:name>")
-    @require_token
-    def screenshot(name: str):
-        return send_from_directory(SCREENSHOTS_DIR, name)
-
-    return app
+            while not self.shutdown_event.is_set():
+                updates, timed_out = self.tg.get_updates(offset=offset, timeout=20)
+                if timed_out:
+                    time.sleep(min(backoff, 5.0))
+                    backoff = min(backoff * 1.5, 5.0)
+                    continue
+                backoff = 1.0
+                for upd in updates:
+                    uid = upd.get("update_id")
+                    if isinstance(uid, int):
+                        offset = uid + 1
+                    if "message" in upd and isinstance(upd["message"], dict):
+                        try:
+                            self._msg_executor.submit(self.handle_message, upd["message"])
+                        except RuntimeError:
+                            break
+        finally:
+            self._msg_executor.shutdown(wait=False, cancel_futures=True)
 
 
-app = create_app()
+def main() -> int:
+    if not TG_BOT_TOKEN:
+        print("Error: TG_BOT_TOKEN is empty.", file=sys.stderr)
+        return 1
+    store = AccountStore(COOKIES_STORE_PATH)
+    state = BotStateStore(STATE_STORE_PATH)
+    tg = TelegramBotClient(TG_BOT_TOKEN, TG_ADMIN_UID)
+    exe_path = find_browser_executable()
+    service = MultiUserBotService(tg=tg, store=store, state=state, exe_path=exe_path)
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        service.shutdown_event.set()
+        with service.jobs_lock:
+            uids = list(service.active_jobs_by_uid.keys())
+        for uid in uids:
+            service.cancel_user_job(uid)
+
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+    try:
+        service.poll_forever()
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+    return 0
+
 
 if __name__ == "__main__":
-    _log_line(f"{APP_TITLE} — {APP_DEVELOPER}", "ok")
-    _log_line(f"cookies file: {COOKIES_FILE}", "info")
-    _log_line(f"accounts loaded: {len(app.view_functions) and ''}", "info")
-    app.run(host=HOST, port=PORT, threaded=True)
+    raise SystemExit(main())
